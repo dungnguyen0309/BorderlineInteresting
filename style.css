@@ -248,8 +248,8 @@ summary + .src-h { margin-top: 4px; }
 /* The key figures as one line under the subtitle. */
 .keyline { margin: -6px 0 12px !important; }
 
-/* Eight sections in one row over a single rule; the panel wraps them to two rows below (#info .tabs) except on
-   phones under 761px tall and short landscape screens. The row scrolls sideways when they do not fit (a swipe, the wheel or
+/* Nine sections in one row over a single rule; the panel wraps them to two rows below (#info .tabs) except on
+   phones under 375px wide or 761px tall and short landscape screens. The row scrolls sideways when they do not fit (a swipe, the wheel or
    the arrow keys); a fade at an edge says more tabs lie that way (.more-l and .more-r, set by app.js). The strip clips,
    so the focus ring sits inside the tab, which has side padding to keep it off the letters. */
 .tabs { display: flex; gap: 10px; overflow-x: auto; scrollbar-width: none; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -477,11 +477,13 @@ button.link { text-decoration-color: color-mix(in srgb, currentColor 45%, transp
 .chart .dot { stroke: var(--panel); stroke-width: 2; }
 .ln.s1 { stroke: var(--s1); }
 .ln.s2 { stroke: var(--s2); }
+.ln.s3 { stroke: var(--s3); }
 .pt.s1 { fill: var(--s1); }
 .pt.s2 { fill: var(--s2); }
+.pt.s3 { fill: var(--s3); }
 rect.s1, .dot.s1, .sw.s1 { fill: var(--s1); background: var(--s1); }
 rect.s2, .dot.s2, .sw.s2 { fill: var(--s2); background: var(--s2); }
-rect.s3, .sw.s3 { fill: var(--s3); background: var(--s3); }
+rect.s3, .dot.s3, .sw.s3 { fill: var(--s3); background: var(--s3); }
 rect.so, .sw.so { fill: var(--so); background: var(--so); }
 /* "The rest" is pale on purpose, so a 1px outline (3:1 on the panel) shows where its segment ends. */
 rect.so { stroke: var(--field); stroke-width: 1px; vector-effect: non-scaling-stroke; }
@@ -670,13 +672,14 @@ body.no-ghostcard #ghostCard { display: none; }
 #info .tabs { position: sticky; top: -16px; z-index: 1; background: var(--panel); padding-top: 6px; margin-right: 48px; box-shadow: 48px -1px var(--panel), 48px 0 var(--line); }
 /* Phones: once pinned under the handle, the tab row and the way back sit above its 44px hit area (Close stays on top). */
 @media (max-width: 720px) { #info .tabs { top: 6px; z-index: 2; } #info .backrow { z-index: 2; } }
-/* The eight tabs wrap to two rows instead of scrolling, four beside Close and four under it, each row on its own
+/* The nine tabs wrap to two rows instead of scrolling, four beside Close and five under it, each row on its own
    rule (the ::before is the break and the first rule). The order keeps the reading order. Four tabs fit beside a 44px
-   Close only without side padding: the rows do not clip, so the focus ring sits outside the tab instead. The
-   narrowest phones and short landscape screens keep the scrolling row, and so do phones under 761px tall (an iPhone
-   in Safari), where a second row would leave the half-height sheet 43px for the section itself. */
-@media (min-width: 721px) and (min-height: 501px), (min-width: 360px) and (min-height: 761px) {
-  #info .tabs { flex-wrap: wrap; gap: 0 8px; overflow: visible; margin-right: 0; box-shadow: 18px 0 var(--panel); } /* the shadow covers the right padding, where a chart's last year label sticks out */
+   Close only without side padding: the rows do not clip, so the focus ring sits outside the tab instead. The 6px gap
+   lets the five fit: 304px of labels in the 334px desktop row, 337px at 375px. Phones under 375px wide (the five need
+   328px, the row has 322 at 360), short landscape screens and phones under 761px tall (an iPhone in Safari, where a
+   second row would leave the half-height sheet 43px for the section itself) keep the scrolling row. */
+@media (min-width: 721px) and (min-height: 501px), (min-width: 375px) and (min-height: 761px) {
+  #info .tabs { flex-wrap: wrap; gap: 0 6px; overflow: visible; margin-right: 0; box-shadow: 18px 0 var(--panel); } /* the shadow covers the right padding, where a chart's last year label sticks out */
   #info .tabs [role="tab"] { padding-left: 0; padding-right: 0; }
   #info .tabs [role="tab"]:focus-visible { outline-offset: 2px; }
   #info .tabs::before { content: ""; order: 1; flex: 0 0 100%; margin-bottom: 6px; border-top: 1px solid var(--line); }

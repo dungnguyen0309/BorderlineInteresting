@@ -1772,7 +1772,7 @@ function hotButton(it) {
 
 const TABS = [
   ['overview', 'Overview'], ['people', 'People'], ['economy', 'Economy'], ['institutions', 'Institutions'],
-  ['security', 'Security'], ['religion', 'Religion'], ['divisions', 'Divisions'], ['geography', 'Geography']
+  ['security', 'Security'], ['religion', 'Religion'], ['divisions', 'Divisions'], ['geography', 'Geography'], ['relations', 'Relations']
 ];
 
 // Names, codes, trends, age pyramid and economy mix: data/atlas.json, fetched the first time it is needed.
@@ -2054,9 +2054,10 @@ const REST = new Set('other unspecified unknown none not stated no answer or and
 const rest = n => /^(other|unspecified|unknown|not stated|none[ /](or )?unspecified)\b/i.test(n) && n.toLowerCase().split(/[\s/,]+/).every(w => REST.has(w));
 console.assert(rest('Other') && rest('Other/none/unspecified') && rest('None or unspecified') && !rest('Other Christian') && !rest('None')
   && pctIn([37.4, 44])(44).includes('pad') && !pctIn([30, 44])(44).includes('pad') && pctIn([0.032, 5])(5) === '5%', 'residual rows and padded shares');
-const shareBars = items => {
-  const f = pctIn(items.map(x => x[1]));
-  return `<ul class="bars">${[...items].sort((a, b) => rest(a[0]) - rest(b[0]) || b[1] - a[1]).map(([name, pc, q]) => `
+// fmt and sort = false serve scores out of 100 kept in a set order (Governance scores).
+const shareBars = (items, f = pctIn(items.map(x => x[1])), sort = true) => {
+  const list = sort ? [...items].sort((a, b) => rest(a[0]) - rest(b[0]) || b[1] - a[1]) : items;
+  return `<ul class="bars">${list.map(([name, pc, q]) => `
   <li><span class="bl">${esc(name).replace(/\//g, '/​')}</span><span class="bt"><i style="width:${Math.min(100, pc)}%"></i></span><span class="bv">${qual(q)}${f(pc)}</span></li>`).join('')}</ul>`;
 };
 const srcLink = (text, url) => (url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text));
@@ -2351,6 +2352,144 @@ function securityHTML(d, a, ind) {
     ...(security.failed ? ['nuclear status', 'notes on the forces'] : []), secPhotos?.failed && 'photos']);
   return out.length ? out.join('') + failed : failed || `<p class="empty">No security figures for ${esc(d.name)} in the sources used here.</p>`;
 }
+
+// Memberships, the ICJ, aid and (once the owner has built them) UN votes: data/relations.json from
+// scripts/build_relations.py. Governance, migration, health and energy: data/extra.json from scripts/build_extra.py.
+// History and dates from the Factbook: data/background.json from scripts/build_background.py. Each is fetched the
+// first time a tab that shows it is opened (tabFiles, from setTab and countryHTML).
+let relations = null, extra = null, background = null;
+const loadRelations = panelFile(() => getJSON('data/relations.json'), r => { relations = r; }, { countries: {}, orgNames: {} });
+const loadExtra = panelFile(() => getJSON('data/extra.json'), e => { extra = e; }, { countries: {} });
+const loadBackground = panelFile(() => getJSON('data/background.json'), b => { background = b; }, { countries: {} });
+function tabFiles(id) {
+  if (id === 'relations' && !relations) loadRelations();
+  if (['people', 'institutions', 'geography'].includes(id) && !extra) loadExtra();
+  if (id === 'overview' && !background) loadBackground();
+}
+const yv = (p, fmt) => p && `${fmt(p[0])} <span class="yr">${p[1]}</span>`;
+const num = d3.format(',');
+const n1 = v => d3.format('.1~f')(v);
+
+// The six Worldwide Governance Indicators, out of 100, and the V-Dem regime type: folded at the end of Institutions.
+const GOV = [['va', 'Voice and accountability'], ['pv', 'Political stability'], ['ge', 'Government effectiveness'],
+  ['rq', 'Regulatory quality'], ['rl', 'Rule of law'], ['cc', 'Control of corruption']];
+function governanceHTML(d) {
+  const g = extra?.countries[d.iso3]?.gov;
+  if (!g) return '';
+  const scores = GOV.filter(([k]) => g[k]);
+  const y = scores.length ? d3.greatest(d3.rollups(scores, v => v.length, ([k]) => g[k][1]), r => r[1])[0] : g.regime?.year; // the most common year
+  const bars = scores.length ? `<h4>Out of 100, ${y}</h4>${shareBars(scores.map(([k, l]) => [g[k][1] === y ? l : `${l} (${g[k][1]})`, g[k][0]]), d3.format('.1f'), false)}` : '';
+  const r = g.regime, when = r && [r.since && `since ${r.since}`, r.year !== y && `as of ${r.year}`].filter(Boolean).join(', ');
+  return `<details class="sect"><summary>Governance scores</summary>
+    ${r ? dl([['Regime type', `${esc(r.type)}${when ? ` <span class="yr">${when}</span>` : ''}`]]) : ''}${bars}</details>`;
+}
+
+// Migrants, remittances and the people UNHCR counts: folded in People.
+function migrationHTML(d) {
+  const m = extra?.countries[d.iso3]?.mig;
+  if (!m) return '';
+  const at = v => (v ? `${num(v)} <span class="yr">${m.dispYear}</span>` : null); // a 0 count is left out, like a missing one
+  const net = m.net?.[0] && `${num(Math.abs(m.net[0]))} more ${m.net[0] > 0 ? 'arrived than left' : 'left than arrived'} <span class="yr">${m.net[1]}</span>`;
+  const rows = [
+    ['Migrants in population', yv(m.stock, pct)], ['Net migration', net], ['Remittances received', yv(m.remit, v => `${pct(v)} of GDP`)],
+    ['Refugees hosted', at(m.host?.[0])], ['Asylum seekers hosted', at(m.host?.[1])], ['Others needing protection', at(m.host?.[2])],
+    ['Refugees from here', at(m.from?.[0])], ['Asylum seekers from here', at(m.from?.[1])], ['Internally displaced', at(m.idp)]
+  ];
+  const chips = (title, list) => { const b = (list || []).map(([iso]) => countryButton(byIso.get(iso))).filter(Boolean); return b.length ? `<h4>${title}</h4><div class="chips">${b.join('')}</div>` : ''; };
+  const y0 = extra.years.mig[0], since = sinceFrom(y0, m.hostS, m.fromS);
+  const chart = trendChart([{ name: 'Hosted', cls: 's1', values: m.hostS }, { name: 'From here', cls: 's2', values: m.fromS }], num,
+    `Refugees and others in need of protection, hosted in ${d.name} and from ${d.name}${since}`, null, { start: y0, tickFmt: big });
+  return `<details class="sect"><summary>Migration and refugees</summary>${dl(rows)}
+    ${chips('Main origins of those hosted', m.origins)}${chips('Main hosts of those from here', m.hosts)}
+    ${chart.startsWith('<p') ? '' : `<h4>Refugees and others in need of protection${since}</h4>${chart}`}</details>`;
+}
+
+// Health, schooling and the Human Development Index: folded in People.
+function healthHTML(d) {
+  const h = extra?.countries[d.iso3]?.health;
+  if (!h) return '';
+  const of = unit => v => `${pct(v)} ${unit}`;
+  const rows = [
+    ['Human Development Index', h.hdi && `${d3.format('.3f')(h.hdi[0])} <span class="yr">${h.hdi[1]}${h.hdiRank ? ` · ${ordinal(h.hdiRank)} of ${extra.hdiRanked}` : ''}</span>`],
+    ['Maternal deaths', yv(h.mmr, v => `${num(v)} per 100,000 live births`)],
+    ['Health spending', yv(h.spend, of('of GDP'))],
+    ['Doctors', yv(h.doctors, v => `${d3.format('.2~f')(v)} per 1,000 people`)],
+    ['Measles vaccination', yv(h.measles, of('of children aged 12 to 23 months'))],
+    ['Adult literacy', yv(h.literacy, of('of people aged 15 and over'))],
+    ['Tertiary enrolment', yv(h.tertiary, of('gross'))],
+    ['Education spending', yv(h.eduSpend, of('of GDP'))]
+  ];
+  const y0 = extra.years.hdi[0], since = sinceFrom(y0, h.hdiS);
+  const chart = trendChart([{ name: d.name, cls: 's1', values: h.hdiS }], d3.format('.3f'), `Human Development Index of ${d.name}${since}`, 'HDI', { start: y0, zero: false });
+  return `<details class="sect"><summary>Health and schooling</summary>${dl(rows)}
+    ${h.tertiary?.[0] > 100 ? '<p class="note">Tertiary enrolment counts students of any age against the age group, so it can pass 100%.</p>' : ''}
+    ${chart.startsWith('<p') ? '' : `<h4>Human Development Index${since}</h4>${chart}`}</details>`;
+}
+
+// Energy, emissions, water, protected land and air: folded at the end of Geography.
+const tonnes = v => (v >= 1000 ? num(Math.round(v)) : d3.format('.3~r')(v)) + ' Mt';
+function energyHTML(d) {
+  const e = extra?.countries[d.iso3]?.energy;
+  if (!e) return '';
+  const share = unit => v => `${v >= 1000 ? num(Math.round(v)) + '%' : pct(v)} ${unit}`;
+  const rows = [
+    [e.imports?.[0] < 0 ? 'Net energy exports' : 'Net energy imports', e.imports && yv([Math.abs(e.imports[0]), e.imports[1]], share('of energy use'))],
+    ['Energy use per person', yv(e.use, v => `${num(v)} kg of oil equivalent`)],
+    ['Access to electricity', yv(e.access, share('of people'))],
+    ['Greenhouse gases', yv(e.ghg, v => `${tonnes(v)} CO₂e`)],
+    ['Water stress', yv(e.water, share('of renewable freshwater withdrawn'))],
+    ['Protected areas', yv(e.protected, share('of land and sea'))],
+    ['Fine particles (PM2.5)', yv(e.pm25, v => `${n1(v)} µg/m³ a year`)]
+  ];
+  const y0 = extra.years.ghg[0], since = sinceFrom(y0, e.ghgS);
+  const chart = trendChart([{ name: d.name, cls: 's1', values: e.ghgS }], tonnes, `Greenhouse gas emissions of ${d.name}${since}, million tonnes of CO₂ equivalent`, 'Emissions', { start: y0, tickFmt: num });
+  return `<details class="sect"><summary>Energy and climate</summary>${dl(rows)}
+    ${e.water?.[0] > 100 ? '<p class="note">Over 100% means more fresh water is drawn than nature renews.</p>' : ''}
+    ${chart.startsWith('<p') ? '' : `<h4>Greenhouse gas emissions${since}, million tonnes of CO₂ equivalent</h4>${chart}`}</details>`;
+}
+
+// The Factbook's background text and dates, folded at the end of Overview: the first paragraph, then the rest.
+function backgroundHTML(d) {
+  const b = background?.countries[d.iso3];
+  if (!b) return '';
+  const note = k => (b.notes?.[k]?.length ? `<br><span class="yr">${esc(b.notes[k].map(sentence).join(' '))}</span>` : '');
+  const rows = [['Independence', 'ind'], ['National holiday', 'hol'], ['Constitution', 'con']].map(([l, k]) => [l, b[k] && esc(b[k]) + note(k)]);
+  const p = (b.bg || []).map(t => `<p>${esc(t)}</p>`);
+  return `<details class="sect"><summary>History</summary>${p[0] || ''}
+    ${p.length > 1 ? `<details class="figs"><summary>Read the rest</summary>${p.slice(1).join('')}</details>` : ''}${dl(rows)}</details>`;
+}
+
+// The Relations tab: UN votes (when built), the groups the map can show, the ICJ, aid, then every other membership.
+function relationsHTML(d) {
+  const iso = d.iso3, out = [];
+  if (!iso) return `<p class="empty">No relations for ${esc(d.name)} in the sources used here.</p>`;
+  const r = relations?.countries[iso] || {}, V = relations?.votes, v = r.votes;
+  if (V && v) {
+    const last = V.years[1] - V.years[0], name = p => byIso.get(p)?.d.name || p;
+    const powers = V.with.filter(p => p !== iso && v[p]);
+    const now = powers.filter(p => v[p][last] != null).map(p => [name(p), v[p][last]]);
+    const since = sinceFrom(V.years[0], ...powers.map(p => v[p]));
+    const chart = trendChart(powers.map((p, k) => ({ name: name(p), cls: 's' + (k + 1), values: v[p] })), x => d3.format('.0f')(x) + '%',
+      `Votes in the UN General Assembly cast the same way as ${AND.format(powers.map(name))}, by session${since}`, null, { start: V.years[0], gaps: true });
+    if (now.length || !chart.startsWith('<p')) {
+      out.push(`<h3>UN General Assembly votes</h3><p class="note">Share of recorded votes cast the same way.</p>
+        ${now.length ? `<h4>${ordinal(V.session)} session, ${V.years[1]} to ${V.years[1] + 1}</h4>${shareBars(now, x => d3.format('.0f')(x) + '%')}` : ''}
+        ${chart.startsWith('<p') ? '' : `<h4>By session${since}</h4>${chart}`}`);
+    }
+  }
+  const groups = blocs.blocs.filter(b => b.role.has(iso)).map(b => groupChip(b, iso));
+  if (groups.length) out.push(`<h3>Groups</h3><div class="chips">${groups.join('')}</div>`);
+  if (!relations) return out.join('') + '<p class="empty">Loading…</p>';
+  const icj = r.law?.icj ? `Accepted <span class="yr">declaration of ${longDate(r.law.icj)}</span>` : d.status === 'un' && !relations.failed ? 'No declaration' : null;
+  const facts = [['ICJ compulsory jurisdiction', icj], ['Net aid received', yv(r.oda, v => `${pct(v)} of GNI`)]].filter(x => x[1]);
+  if (facts.length) out.push(`<h3>Court and aid</h3>${dl(facts)}`);
+  const names = relations.orgNames || {}, coll = new Intl.Collator('en');
+  const orgs = (r.orgs || []).map(k => [names[k] || k, k, r.roles?.[k]]).sort((a, b) => coll.compare(a[0], b[0]))
+    .map(([nm, k, role]) => `<li>${esc(nm)}${role ? ` (${esc(role)})` : ''}${nm !== k ? ` <span class="yr">${esc(k)}</span>` : ''}</li>`);
+  if (orgs.length) out.push(`<h3>${groups.length ? 'Other memberships' : 'Memberships'}</h3>${r.orgsNote ? `<p class="note">${esc(sentence(r.orgsNote))}</p>` : ''}${capped(orgs, 6, 'ul', 'plain lines', 'orgs')}`);
+  const failed = relations.failed ? notLoaded(['memberships, the ICJ and aid figures']) : '';
+  return out.length ? out.join('') + failed : failed || `<p class="empty">No relations for ${esc(d.name)} in the sources used here.</p>`;
+}
 function countryHTML(f) {
   // "Region, income" with each part kept whole, so a narrow panel breaks at the comma, never inside
   // "upper middle income". Status gets its own line, only when it is not plain UN membership.
@@ -2360,6 +2499,7 @@ function countryHTML(f) {
   // Map areas without a country record (Somaliland, Northern Cyprus) that the contested layer covers are named as such.
   const status = d.status ? d.status !== 'un' && STATUS[d.status] : contested.some(c => c.feature === f.key) && 'Disputed area';
   if (!atlas) loadAtlas();
+  if (d.iso3) tabFiles(S.tab);
   const a = atlas?.countries[d.iso3] || {};
   const wait = '<p class="empty">Loading…</p>';
 
@@ -2436,7 +2576,8 @@ function countryHTML(f) {
   const bare = !d.v && !a.x && !a.pop && !a.gdp;
   // atlas.json on its way or failed: keep the figures that came with the map, and say the rest is loading or did
   // not load (not "No data").
-  const extras = d.iso3 ? peopleExtras(d) : '', lostPeople = (d.iso3 && peopleData?.lost) || [];
+  const extras = d.iso3 ? migrationHTML(d) + healthHTML(d) + peopleExtras(d) : '';
+  const lostPeople = d.iso3 ? [...(peopleData?.lost || []), extra?.failed && 'migration, health and schooling figures'] : [];
   const early = rows => (d.v ? `${dl(rows)}${MORE_COMING}` : wait);
   const peoplePanel = !atlas ? early(people) + notLoaded(lostPeople) + extras
     : atlas.failed ? `${noFigures}${d.v ? dl(people) : ''}${notLoaded(['other figures', 'the population trend', 'the age pyramid', ...lostPeople])}${extras}`
@@ -2503,18 +2644,21 @@ function countryHTML(f) {
   const panels = {
     // One line for everything that failed, where the summary would start.
     overview: symbolsHTML(d, f) + notLoaded([symbols?.failed && 'the flag and coat of arms', atlas?.failed && 'names and codes',
-      ...(profiles?.failed ? ['the summary', 'leaders'] : []), photos?.failed && 'photos']) +
+      ...(profiles?.failed ? ['the summary', 'leaders'] : []), photos?.failed && 'photos', d.iso3 && background?.failed && 'history']) +
       prof.overview + (facts.length ? `<h3>Key facts</h3>${dl(facts)}` : '') +
       (prof.leaders ? `<h3>Leaders and system</h3>${prof.leaders}` : '') + links + photosHTML(d) +
-      (atlas && !atlas.failed && hasNames ? `<details class="sect"><summary>Names and codes</summary>${dl(codes)}</details>` : ''),
+      (atlas && !atlas.failed && hasNames ? `<details class="sect"><summary>Names and codes</summary>${dl(codes)}</details>` : '') +
+      (d.iso3 ? backgroundHTML(d) : ''),
     people: peoplePanel,
     economy: economyPanel,
-    institutions: prof.institutions,
+    institutions: prof.institutions + (d.iso3 ? governanceHTML(d) + notLoaded([extra?.failed && 'governance scores']) : ''),
     security: securityHTML(d, a, ind),
     religion: prof.religion,
     divisions: prof.divisions,
     geography: `${dl(geo)}${atlas?.failed ? notLoaded(['forest cover', 'CO₂ per person']) : ''}<p class="note">Lengths are measured on a 1:50m map and usually come out shorter than official figures.${lengthsNote ? ' ' + esc(lengthsNote) : ''}</p>
-      ${nbs.length ? `<h3>Neighbours</h3><div class="chips">${nbs.map(countryButton).join('')}</div>` : ''}`
+      ${nbs.length ? `<h3>Neighbours</h3><div class="chips">${nbs.map(countryButton).join('')}</div>` : ''}
+      ${d.iso3 ? energyHTML(d) + notLoaded([extra?.failed && 'energy and climate figures']) : ''}`,
+    relations: relationsHTML(d)
   };
 
   // A tab holding one line only says so in its name for screen readers: a section that failed is not an empty one.
@@ -2788,7 +2932,7 @@ function renderInfo() {
   const keep = S.sel.obj === lastShown && k !== 'list' ? {
     scroll: box.scrollTop,
     more: [...box.querySelectorAll('button.more[aria-expanded="true"]')].map(b => b.dataset.key),
-    open: [...box.querySelectorAll('#infoBody details')].map(d => d.open)
+    open: [...box.querySelectorAll('#infoBody details')].map(d => [d.open, d.firstElementChild.textContent])
   } : null;
   if (!keep) box.style.minHeight = ''; // a new item starts at its own height (setTab)
   if (S.sel.obj !== lastShown) retryFailed(); // a newly opened panel (not a redraw) asks again for files that failed
@@ -2809,7 +2953,11 @@ function renderInfo() {
       if (b) { b.previousElementSibling.classList.remove('capped'); b.setAttribute('aria-expanded', 'true'); b.textContent = 'Show fewer'; }
     }
     const ds = box.querySelectorAll('#infoBody details');
-    if (ds.length === keep.open.length) ds.forEach((d, i) => { d.open = keep.open[i]; });
+    if (ds.length === keep.open.length) ds.forEach((d, i) => { d.open = keep.open[i][0]; });
+    else { // a late file added or removed a section: its open neighbours stay open, found by name
+      const opened = new Set(keep.open.filter(o => o[0]).map(o => o[1]));
+      for (const d of ds) if (d.classList.contains('sect') && opened.has(d.firstElementChild.textContent)) d.open = true;
+    }
     box.scrollTop = keep.scroll;
   } else {
     box.scrollTop = 0;
@@ -2825,6 +2973,7 @@ function setTab(id, focus) {
   S.tab = id;
   if (changed) history.replaceState(history.state, '', urlFor(hashFor(S.sel?.kind, S.sel?.obj))); // a reload or a link opens this tab; Back does not step through tabs
   if (id === 'security' && !secPhotos) loadSecPhotos(); // redraws the panel when the photos arrive
+  if (S.sel?.kind === 'country' && S.sel.obj.d.iso3) tabFiles(id); // likewise
   // Beside the globe the panel keeps the tallest height it has had for this country, so it does not jump between tabs.
   // (The phone sheet has a set height.)
   const box = $('#info');
@@ -2848,7 +2997,7 @@ function setTab(id, focus) {
   if (changed && panel) enter([panel]);
   tabStrip(true);
 }
-// The tab row is one strip that scrolls sideways when the eight tabs do not fit: the chosen tab goes to the middle,
+// The tab row is one strip that scrolls sideways when the nine tabs do not fit: the chosen tab goes to the middle,
 // so its neighbours show on both sides, and a fade marks each edge with more tabs beyond it.
 function tabStrip(smooth) {
   const t = $('#info .tabs'), tab = t?.querySelector('[aria-selected="true"]');
@@ -3093,6 +3242,12 @@ function renderSources() {
         : security.sources.map(s => `<li>${srcLink(s.title, s.url)}, ${esc(s.publisher)}${s.date ? `, ${esc(s.date)}` : ''}</li>`).join('');
     });
   }
+  // UN votes are listed once relations.json carries them (the owner builds them from the Library's file).
+  loadRelations().then(() => {
+    const s = relations.votes && relations.sources?.find(x => x.id === 'votes');
+    $('#votesSource').hidden = !s;
+    if (s) $('#votesSource').innerHTML = `UN General Assembly votes: ${s.name ? `${srcLink(s.name, s.url)}. ` : ''}${esc(s.attribution)} (${esc(s.licence)}). Recorded votes on adopted resolutions only; most resolutions pass without a vote.`;
+  });
   if (!peopleData?.history) { // asked again on the next opening after a failed load
     loadPeople().then(() => {
       const list = peopleData?.history?.sources || [];
