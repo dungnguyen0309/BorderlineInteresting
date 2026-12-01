@@ -318,8 +318,9 @@ export default {
     for (const c of cities) {
       if (k < (c.cap ? 1.8 : 3)) continue;
       const [x, y] = proj(c.at);
-      ctx.font = `${c.cap ? 'italic 500 11.5px' : '500 11px'} ${FONT}`;
-      const w = ctx.measureText(c.n).width, box = [x + 5, y - 7, x + 7 + w, y + 7];
+      const font = `${c.cap ? 'italic 500 11.5px' : '500 11px'} ${FONT}`;
+      ctx.font = font;
+      const w = textWidth(ctx, font, 0, c.n), box = [x + 5, y - 7, x + 7 + w, y + 7]; // measured once per name
       if (box[2] > api.w - 4 || x < 4 || !api.onFace(box) || overlaps(boxes, box)) continue; // not cut by the window edge or the limb
       boxes.push(box);
       const on = fOf && inkOf(fOf.get(c.iso));

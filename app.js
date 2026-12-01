@@ -123,13 +123,15 @@ function fetchLive(u, opts) {
 }
 const getJSON = (u, opts) => fetchLive(u, opts).then(r => r.json());
 
-async function load() {
+// fetched: called once the map data has arrived, before it is prepared.
+async function load(fetched) {
   // The light map is optional: if it fails, the detailed one is drawn while moving too.
   const lightMap = getJSON(MAP_URL_LO).catch(() => null);
   // Name positions, one per shape of MAP_URL in its order; optional too: without them names go on the centroid.
   const labelData = getJSON('data/labels.json').catch(() => null);
   [topo, info, hot, blocs] = await Promise.all([MAP_URL, 'data/countries.json', 'data/hotspots.json', 'data/blocs.json'].map(u => getJSON(u)));
   const lab = await labelData;
+  fetched?.();
 
   // The preparation yields to input every 40 ms (as loadHi does), so no one task holds the page for long on a slow phone.
   let since = performance.now();
@@ -137,10 +139,11 @@ async function load() {
   await breathe();
   const obj = topo.objects.countries;
   const nb = topojson.neighbors(obj.geometries);
-  features = topojson.feature(topo, obj).features;
-  const labels = lab?.map === MAP_URL && lab.labels?.length === features.length ? lab.labels : null;
+  // Kept local until the end: draw() waits for `features`, so a redraw asked for mid-load (a font arriving) waits too.
+  const all = topojson.feature(topo, obj).features;
+  const labels = lab?.map === MAP_URL && lab.labels?.length === all.length ? lab.labels : null;
   const keepLarger = (map, k, f) => { if (k && (!map.has(k) || map.get(k).area < f.area)) map.set(k, f); };
-  for (const [i, f] of features.entries()) {
+  for (const [i, f] of all.entries()) {
     await breathe();
     f.i = i;
     f.key = f.id ?? f.properties.name;
@@ -164,9 +167,9 @@ async function load() {
     keepLarger(byIso, f.d.iso3, f);
     keepLarger(byKey, f.key, f);
   }
-  byArea = [...features].sort((a, b) => b.area - a.area);
+  byArea = [...all].sort((a, b) => b.area - a.area);
   await breathe();
-  for (const f of features) { f.cap = capOf(flatPoints(f.geometry)); await breathe(); }
+  for (const f of all) { f.cap = capOf(flatPoints(f.geometry)); await breathe(); }
   borders = topojson.mesh(topo, obj, (a, b) => a !== b);
   await breathe();
   coast = topojson.mesh(topo, obj, (a, b) => a === b);
@@ -190,7 +193,7 @@ async function load() {
     await breathe();
     coastLo = topojson.mesh(lo, lobj, (a, b) => a === b);
   } else {
-    for (const f of features) f.lo = f;
+    for (const f of all) f.lo = f;
     bordersLo = borders; coastLo = coast;
   }
 
@@ -204,6 +207,7 @@ async function load() {
     blocById.set(b.id, b);
   }
   contested = hot.contested.map(contestedShape).filter(Boolean);
+  features = all;
 }
 
 // A contested area is a whole map shape, the parts of the holder's shape that contain its points,
@@ -445,7 +449,7 @@ function unitOf(l) {
   }
   return u;
 }
-let fast = null; // set by render() for frames at the 1:110m and 1:50m levels, and for moving 1:10m frames
+let fast = null; // set by render() for each frame
 function fastView([lon, lat], clip) {
   const [tx, ty] = proj.translate(), [ax, ay] = proj([0, 0]), [bx, by] = proj([90, 0]), [zx, zy] = proj([0, 90]), c = Math.cos(lat * RAD);
   return {
@@ -744,8 +748,9 @@ function render() {
   // off screen cost nothing (the clip edge lies past the window's corners; at least 2 degrees, where the clip stays exact).
   const clip = Math.max(2, viewRadius(24) * 180 / Math.PI);
   proj.clipAngle(clip);
-  // At 1:10m only while moving: d3 would stream every point of a country's main ring (France's) through clipping.
-  fast = lod !== 'hi' || S.moving ? fastView(c, clip) : null;
+  // At rest trace() draws only the shapes it can draw as d3 would, and hands the rest to d3; so a 1:10m frame at rest
+  // does not stream every point of a country's main ring (France's) through d3's clipping and resampling.
+  fast = fastView(c, clip);
   const view = [proj.rotate(), proj.scale(), proj.translate(), S.w, S.h, lod, !!hiMap].join();
   if (S.moving || view !== projView) { projCache.clear(); projView = view; }
   // A finger moving the globe on a touch screen: at most two canvas pixels per CSS pixel (under half the pixels of a
@@ -1360,6 +1365,7 @@ function frame({ at, k } = {}) {
       if (Math.abs(now.x - fr.x) > 1 || Math.abs(now.y - fr.y) > 1) frame();
     }).on('interrupt.fly', landed);
   }
+  return true;
 }
 
 // The centre of the smallest cap round some points, so a group's far members sit at the same distance from the
@@ -1459,8 +1465,14 @@ function select(kind, obj, { fly = false, push = true, focus = false, state = nu
   renderInfo();
   if (wasFold !== foldKey()) renderLegend();
   layoutChrome();
-  if (!obj || kind === 'list' || (kind === 'point' && !fly)) frame();
-  else frame(fly || kind === 'compare' ? view(kind, obj) : { at: kind === 'country' ? obj.anchor : obj.at });
+  const move = () => {
+    const moves = !obj || kind === 'list' || (kind === 'point' && !fly) ? frame()
+      : frame(fly || kind === 'compare' ? view(kind, obj) : { at: kind === 'country' ? obj.anchor : obj.at });
+    // A move paints in its own ticks from the next frame: a redraw asked for meanwhile (a blur) would paint the old view.
+    if (moves) queued = false; else draw();
+  };
+  // The globe starts to move in the frame after the panel's, so the first paint after a tap or key is the panel.
+  if (S.booting) move(); else requestAnimationFrame(move);
   if (obj && focus) $('#infoTitle')?.focus({ preventScroll: true });
   if (!obj && prev && !fromPanel) S.returnFocus = null;
   if (!obj && prev && fromPanel) {
@@ -1472,7 +1484,6 @@ function select(kind, obj, { fly = false, push = true, focus = false, state = nu
     back.focus({ preventScroll: true });
     S.returnFocus = null;
   }
-  draw();
 }
 
 function setLayer(id, on) {
@@ -1953,6 +1964,16 @@ const loadPhotos = panelFile(() => (photoText || Promise.resolve(null))
   .then(t => JSON.parse(t))
   .catch(e => { photoText = null; throw e; }), p => { photos = p; }, { countries: {} });
 const PHOTO_GROUPS = [['nature', 'Nature'], ['culture', 'Culture'], ['cities', 'Cities'], ['transport', 'Getting around']];
+// The 330px thumbnail. A record that holds the original file (no /NNNpx- step) and is wider than that gets the Commons
+// thumbnail URL made from it: /commons/x/xy/Name.jpg -> /commons/thumb/x/xy/Name.jpg/330px-Name.jpg (SVG as PNG,
+// TIFF and PDF as JPEG).
+const thumb = p => (/\/\d+px-/.test(p.img) ? p.img.replace(/\/\d+px-/, '/330px-') : !(p.w > 330) ? p.img
+  : p.img.replace(/\/commons\/(\w\/\w\w)\/([^/]+)$/, (m, h, n) => `/commons/thumb/${h}/${n}/${/\.pdf$/i.test(n) ? 'page1-' : ''}330px-${n}${/\.svg$/i.test(n) ? '.png' : /\.(tiff?|pdf)$/i.test(n) ? '.jpg' : ''}`));
+console.assert(thumb({ img: 'https://upload.wikimedia.org/wikipedia/commons/9/97/V_2.jpg', w: 900 }) === 'https://upload.wikimedia.org/wikipedia/commons/thumb/9/97/V_2.jpg/330px-V_2.jpg'
+  && thumb({ img: 'https://upload.wikimedia.org/wikipedia/commons/thumb/9/97/V.svg/500px-V.svg.png', w: 900 }).endsWith('/330px-V.svg.png')
+  && thumb({ img: 'https://upload.wikimedia.org/wikipedia/commons/a/ab/F.svg', w: 900 }).endsWith('/thumb/a/ab/F.svg/330px-F.svg.png')
+  && thumb({ img: 'https://upload.wikimedia.org/wikipedia/commons/a/ab/F.tif', w: 900 }).endsWith('/F.tif/330px-F.tif.jpg')
+  && thumb({ img: 'https://upload.wikimedia.org/wikipedia/commons/a/ab/F.jpg', w: 300 }).endsWith('/commons/a/ab/F.jpg'), 'thumb');
 // caption: only the historical plates keep a line under them (who drew them, and when); the button already says
 // it, so the line is hidden from screen readers. Thumbnails are Commons' 330px step (sharp at 3x in a 107px slot);
 // the lightbox asks for 1280px.
@@ -1960,7 +1981,7 @@ const PHOTO_GROUPS = [['nature', 'Nature'], ['culture', 'Culture'], ['cities', '
 function photoButton(iso, g, i, p, label, caption = false) {
   const tag = caption ? 'figure' : 'div';
   return `<${tag} class="photo"><button type="button" data-photo="${iso}|${g}|${i}" aria-label="${esc(`${label}: ${p.title}. Open the photo`)}" title="${esc(p.title)}">
-      <img src="${esc(p.img.replace(/\/\d+px-/, '/330px-'))}" alt="" loading="lazy" decoding="async" width="${p.w}" height="${p.h}"></button>
+      <img src="${esc(thumb(p))}" alt="" loading="lazy" decoding="async" width="${p.w}" height="${p.h}"></button>
     ${caption ? `<figcaption aria-hidden="true">${esc(caption === true ? `${label}: ${p.title}` : caption)}</figcaption>` : ''}</${tag}>`;
 }
 // Six photos (two rows), the first of each group leading, then the rest behind "Show all".
@@ -1998,7 +2019,7 @@ function symbolsHTML(d, f) {
   if (!set.length && !shape) return '';
   return `<div class="symbols">${set.map((p, i) => `<figure class="${p.kind === 'Flag' ? 'flag' : 'arms'}">
     <button type="button" data-photo="${d.iso3}|symbols|${i}" aria-label="${esc(p.title)}. Open the image" title="${esc(p.title)}">
-    <img src="${esc(p.img.replace(/\/\d+px-/, '/330px-'))}" alt="" decoding="async" width="${p.w}" height="${p.h}"></button>
+    <img src="${esc(thumb(p))}" alt="" decoding="async" width="${p.w}" height="${p.h}"></button>
     <figcaption aria-hidden="true">${esc(p.kind)}</figcaption></figure>`).join('')}${shape}</div>`;
 }
 function openPhoto(key) {
@@ -2022,7 +2043,7 @@ function openPhoto(key) {
   if (g === 'symbols' && p.kind !== 'Flag') img.className = 'arms'; // a paper ground in dark mode (style.css)
   img.src = p.img.replace(/\/\d+px-/, '/1280px-');
   // The panel's 330px thumbnail (already loaded) stands in under the photo, which fades in over it once it arrives.
-  box.querySelector('.pic').style.backgroundImage = `url("${p.img.replace(/\/\d+px-/, '/330px-')}")`;
+  box.querySelector('.pic').style.backgroundImage = `url("${thumb(p)}")`;
   if (!img.complete) { img.classList.add('wait'); img.addEventListener('load', () => img.classList.remove('wait'), { once: true }); }
   old.replaceWith(img);
   box.querySelector('.cap').textContent = p.caption || (g === 'forces' || g === 'equip' ? `${p.title} (${p.kind})` : p.title);
@@ -2139,8 +2160,7 @@ function historyHTML(d) {
 }
 
 function peopleExtras(d) {
-  if (!peopleData) loadPeople();
-  if (!peopleData) return '';
+  if (!peopleData) return ''; // asked for when People is shown (tabFiles)
   return heightHTML(d) + ethnicHTML(d) + bloodHTML(d) + peoplePhotosHTML(d) + historyHTML(d);
 }
 
@@ -2249,7 +2269,7 @@ function groupChip(b, iso) {
 }
 
 // The Security tab's Factbook text, nuclear status and their sources: data/security.json from
-// scripts/build_security.py, fetched with the first country opened. The figures come from atlas.json (mil).
+// scripts/build_security.py, fetched the first time the Security tab is shown. The figures come from atlas.json (mil).
 let security = null;
 const loadSecurity = panelFile(() => getJSON('data/security.json'), s => { security = s; }, { countries: {}, nuclear: null, sources: [] });
 // Photos of the armed forces and of equipment in service: data/security-photos.json from
@@ -2285,7 +2305,7 @@ const sentence = s => cap(s).replace(/[^.!?)]$|[^.!?]\)$/, '$&.'); // "(VV)" get
 // The Security tab: spending, armed forces and arms trade (World Bank, from SIPRI and IISS), nuclear status,
 // alliances, bases and hot spots, then the Factbook's own text, folded.
 function securityHTML(d, a, ind) {
-  if (!security) loadSecurity();
+  if (S.tab === 'security' && !security) loadSecurity(); // and from setTab
   if (!atlas || !security) return d.v?.mil ? dl([ind('mil')]) + MORE_COMING : '<p class="empty">Loading…</p>';
   const iso = d.iso3, y0 = atlas.milYears?.[0] ?? 1990, m = a.mil || {};
   const last = s => { for (let i = (s?.length || 0) - 1; i >= 0; i--) if (s[i] != null) return [s[i], y0 + i]; return null; };
@@ -2365,6 +2385,7 @@ function tabFiles(id) {
   if (id === 'relations' && !relations) loadRelations();
   if (['people', 'institutions', 'geography'].includes(id) && !extra) loadExtra();
   if (id === 'overview' && !background) loadBackground();
+  if (id === 'people' && !peopleData) loadPeople();
 }
 const yv = (p, fmt) => p && `${fmt(p[0])} <span class="yr">${p[1]}</span>`;
 const num = d3.format(',');
@@ -2576,44 +2597,52 @@ function countryHTML(f) {
   const bare = !d.v && !a.x && !a.pop && !a.gdp;
   // atlas.json on its way or failed: keep the figures that came with the map, and say the rest is loading or did
   // not load (not "No data").
-  const extras = d.iso3 ? migrationHTML(d) + healthHTML(d) + peopleExtras(d) : '';
-  const lostPeople = d.iso3 ? [...(peopleData?.lost || []), extra?.failed && 'migration, health and schooling figures'] : [];
   const early = rows => (d.v ? `${dl(rows)}${MORE_COMING}` : wait);
-  const peoplePanel = !atlas ? early(people) + notLoaded(lostPeople) + extras
-    : atlas.failed ? `${noFigures}${d.v ? dl(people) : ''}${notLoaded(['other figures', 'the population trend', 'the age pyramid', ...lostPeople])}${extras}`
-    : (bare ? (noFigures || (extras ? '' : '<p class="empty">No figures in the sources used here.</p>')) + extras : `${noFigures}${dl(people)}
+  const peoplePanel = () => {
+    // data/people/*.json is asked for when People is shown (tabFiles): until then a bare place says it is loading.
+    const extras = d.iso3 ? migrationHTML(d) + healthHTML(d) + peopleExtras(d) : '', pending = d.iso3 && !peopleData ? wait : '';
+    const lostPeople = d.iso3 ? [...(peopleData?.lost || []), extra?.failed && 'migration, health and schooling figures'] : [];
+    return !atlas ? early(people) + notLoaded(lostPeople) + extras
+      : atlas.failed ? `${noFigures}${d.v ? dl(people) : ''}${notLoaded(['other figures', 'the population trend', 'the age pyramid', ...lostPeople])}${extras}`
+      : (bare ? (noFigures || (extras || pending ? '' : '<p class="empty">No figures in the sources used here.</p>')) + extras + (extras ? '' : pending) : `${noFigures}${dl(people)}
     <h3>Population${sinceYear(a.pop)}</h3>${trendChart([{ name: d.name, cls: 's1', values: a.pop }], big, `Population of ${d.name}${sinceYear(a.pop)}`, 'Population')}
     <h3>Age and sex</h3>${a.pyr ? pyramidChart(a.pyr, a.pyrYear) : '<p class="empty">No data</p>'}${extras}`) + notLoaded(lostPeople);
-  const economyPanel = !atlas ? early(economy) : atlas.failed ? `${noFigures}${d.v ? dl(economy) : ''}${notLoaded(['other figures', 'the GDP trend', 'the sector and electricity mixes'])}` : bare ? (noFigures || '<p class="empty">No figures in the sources used here.</p>') : `${noFigures}${dl(economy)}
+  };
+  const economyPanel = () => (!atlas ? early(economy) : atlas.failed ? `${noFigures}${d.v ? dl(economy) : ''}${notLoaded(['other figures', 'the GDP trend', 'the sector and electricity mixes'])}` : bare ? (noFigures || '<p class="empty">No figures in the sources used here.</p>') : `${noFigures}${dl(economy)}
     <h3>GDP${sinceYear(a.gdp)}, current US$</h3>${trendChart([{ name: d.name, cls: 's1', values: a.gdp?.map(v => (v == null ? null : v * 1e6)) }], v => '$' + big(v), `GDP of ${d.name}${sinceYear(a.gdp)}`, 'GDP')}
     <h3>Economy by sector${sector.year ? `, ${sector.year}` : ''}</h3>${sector.html}
     <h3>Electricity by source${power.year ? `, ${power.year}` : ''}</h3>${power.html}
-    <p class="note">Renewables include hydropower.</p>`;
+    <p class="note">Renewables include hydropower.</p>`);
 
-  const e = edges(f);
-  const landlocked = d.landlocked ?? e.coast === 0;
-  const ap = antipode(f.anchor);
-  const apOn = features.find(g => inBounds(g.bounds, ap) && d3.geoContains(g, ap));
-  const antiOn = S.anti?.name === d.name;
-  const geo = [
-    ['Area', d.area ? areaText(d.area) : null],
-    ['Hemispheres', hemispheres(f)],
-    ['Sea access', atlas?.failed && landlocked ? null : landlocked ? (a.doubly ? 'Doubly landlocked: every neighbour is landlocked too' : 'Landlocked') + (e.coast > 50 ? `; ${km(e.coast)} of shore on inland seas` : '') : `${km(e.coast)} of coastline`],
-    ['Land borders', e.land > 0 ? `${km(e.land)} with ${neighbours(f).length} ${neighbours(f).length === 1 ? 'neighbour' : 'neighbours'}` : 'None'],
-    ['Antipode', `${latText(ap[1])}, ${lngText(ap[0])}, ${apOn ? `in ${esc(apOn.d.name)}` : 'in the ocean'}
+  const geography = () => {
+    const e = edges(f);
+    const landlocked = d.landlocked ?? e.coast === 0;
+    const ap = antipode(f.anchor);
+    const apOn = features.find(g => inBounds(g.bounds, ap) && d3.geoContains(g, ap));
+    const antiOn = S.anti?.name === d.name;
+    const geo = [
+      ['Area', d.area ? areaText(d.area) : null],
+      ['Hemispheres', hemispheres(f)],
+      ['Sea access', atlas?.failed && landlocked ? null : landlocked ? (a.doubly ? 'Doubly landlocked: every neighbour is landlocked too' : 'Landlocked') + (e.coast > 50 ? `; ${km(e.coast)} of shore on inland seas` : '') : `${km(e.coast)} of coastline`],
+      ['Land borders', e.land > 0 ? `${km(e.land)} with ${neighbours(f).length} ${neighbours(f).length === 1 ? 'neighbour' : 'neighbours'}` : 'None'],
+      ['Antipode', `${latText(ap[1])}, ${lngText(ap[0])}, ${apOn ? `in ${esc(apOn.d.name)}` : 'in the ocean'}
       <br><button type="button" class="rk" data-anti="${f.i}" aria-pressed="${antiOn}">${antiOn ? `Back to ${esc(d.name)}` : 'Show on the globe'}</button>`],
-    ['Forest cover', xv('forest', pct, ' of land')],
-    ['CO₂ per person', xv('co2', n1, ' tonnes')]
-  ].filter(r => r[1]);
-  for (const a of contested) {
-    if (a.feature === f.key) geo.push(['Status', esc(contestText(a))]);
-    else {
-      if (d.iso3 && a.holder === d.iso3) geo.push(['Holds', esc(a.note ? `${a.name}. ${a.note}` : `${a.name}, claimed by ${a.claimed}`)]);
-      if (d.iso3 && a.claimant === d.iso3) geo.push(['Claims', esc(`${a.name}, held by ${a.held}`)]);
+      ['Forest cover', xv('forest', pct, ' of land')],
+      ['CO₂ per person', xv('co2', n1, ' tonnes')]
+    ].filter(r => r[1]);
+    for (const a of contested) {
+      if (a.feature === f.key) geo.push(['Status', esc(contestText(a))]);
+      else {
+        if (d.iso3 && a.holder === d.iso3) geo.push(['Holds', esc(a.note ? `${a.name}. ${a.note}` : `${a.name}, claimed by ${a.claimed}`)]);
+        if (d.iso3 && a.claimant === d.iso3) geo.push(['Claims', esc(`${a.name}, held by ${a.held}`)]);
+      }
     }
-  }
-  const lengthsNote = contested.find(a => a.lengthsNote && (a.feature === f.key || (d.iso3 && a.holder === d.iso3)))?.lengthsNote;
-  const nbs = neighbours(f);
+    const lengthsNote = contested.find(a => a.lengthsNote && (a.feature === f.key || (d.iso3 && a.holder === d.iso3)))?.lengthsNote;
+    const nbs = neighbours(f);
+    return `${dl(geo)}${atlas?.failed ? notLoaded(['forest cover', 'CO₂ per person']) : ''}<p class="note">Lengths are measured on a 1:50m map and usually come out shorter than official figures.${lengthsNote ? ' ' + esc(lengthsNote) : ''}</p>
+      ${nbs.length ? `<h3>Neighbours</h3><div class="chips">${nbs.map(countryButton).join('')}</div>` : ''}
+      ${d.iso3 ? energyHTML(d) + notLoaded([extra?.failed && 'energy and climate figures']) : ''}`;
+  };
 
   const groups = blocs.blocs.filter(b => b.role.has(d.iso3)).map(b => groupChip(b, d.iso3));
   const places = hot.items.filter(it => it.countries.includes(d.iso3));
@@ -2632,8 +2661,9 @@ function countryHTML(f) {
     }
   }
 
-  const prof = profilePanels(d);
-  const links = (groups.length ? `<h3>Groups</h3><div class="chips">${groups.join('')}</div>` : '') +
+  let profMemo = null;
+  const prof = () => (profMemo ||= profilePanels(d));
+  const links =(groups.length ? `<h3>Groups</h3><div class="chips">${groups.join('')}</div>` : '') +
     (places.length ? `<h3>Places on the map</h3>${capped(places.map(hotButton), 6, 'div', 'chips', 'places')}` : '') +
     (disputes.length ? `<h3>Disputes</h3><ul class="plain lines">${disputes.map(t => `<li>${t}</li>`).join('')}</ul>` : '');
   // Overview order: summary and key facts, leaders and system, groups and places, photos, then the other names and codes.
@@ -2641,31 +2671,26 @@ function countryHTML(f) {
   const facts = names.filter(r => KEY_FACTS.includes(r[0]) && r[1]), codes = names.filter(r => !KEY_FACTS.includes(r[0]));
   // No "Names and codes" heading over a section holding only the status.
   const hasNames = codes.some(r => r[1] && r[0] !== 'Status');
+  // Each tab's contents, made when the tab is first shown or while the page is idle (lazyPanels).
   const panels = {
     // One line for everything that failed, where the summary would start.
-    overview: symbolsHTML(d, f) + notLoaded([symbols?.failed && 'the flag and coat of arms', atlas?.failed && 'names and codes',
+    overview: () => symbolsHTML(d, f) + notLoaded([symbols?.failed && 'the flag and coat of arms', atlas?.failed && 'names and codes',
       ...(profiles?.failed ? ['the summary', 'leaders'] : []), photos?.failed && 'photos', d.iso3 && background?.failed && 'history']) +
-      prof.overview + (facts.length ? `<h3>Key facts</h3>${dl(facts)}` : '') +
-      (prof.leaders ? `<h3>Leaders and system</h3>${prof.leaders}` : '') + links + photosHTML(d) +
+      prof().overview + (facts.length ? `<h3>Key facts</h3>${dl(facts)}` : '') +
+      (prof().leaders ? `<h3>Leaders and system</h3>${prof().leaders}` : '') + links + photosHTML(d) +
       (atlas && !atlas.failed && hasNames ? `<details class="sect"><summary>Names and codes</summary>${dl(codes)}</details>` : '') +
       (d.iso3 ? backgroundHTML(d) : ''),
     people: peoplePanel,
     economy: economyPanel,
-    institutions: prof.institutions + (d.iso3 ? governanceHTML(d) + notLoaded([extra?.failed && 'governance scores']) : ''),
-    security: securityHTML(d, a, ind),
-    religion: prof.religion,
-    divisions: prof.divisions,
-    geography: `${dl(geo)}${atlas?.failed ? notLoaded(['forest cover', 'CO₂ per person']) : ''}<p class="note">Lengths are measured on a 1:50m map and usually come out shorter than official figures.${lengthsNote ? ' ' + esc(lengthsNote) : ''}</p>
-      ${nbs.length ? `<h3>Neighbours</h3><div class="chips">${nbs.map(countryButton).join('')}</div>` : ''}
-      ${d.iso3 ? energyHTML(d) + notLoaded([extra?.failed && 'energy and climate figures']) : ''}`,
-    relations: relationsHTML(d)
+    institutions: () => prof().institutions + (d.iso3 ? governanceHTML(d) + notLoaded([extra?.failed && 'governance scores']) : ''),
+    security: () => securityHTML(d, a, ind),
+    religion: () => prof().religion,
+    divisions: () => prof().divisions,
+    geography,
+    relations: () => relationsHTML(d)
   };
-
-  // A tab holding one line only says so in its name for screen readers: a section that failed is not an empty one.
-  const tabNote = h => {
-    const only = /^\s*<p class="(empty|note|empty failed)">(?!Loading)[^<]*<\/p>\s*$/.exec(h);
-    return only ? `<span class="sr">, ${only[1].endsWith('failed') ? 'did not load' : 'nothing to show'}</span>` : '';
-  };
+  const shown = panels[S.tab]();
+  lazyPanels = { ...panels, [S.tab]: null };
   // The key figures as one line under the subtitle; People and Economy give their years.
   const keyline = [d.capital && esc(d.capital), d.v?.pop && `${big(d.v.pop[0])} people`, d.v?.gdppc && `${FMT.usd(d.v.gdppc[0])} per person`].filter(Boolean).join(' · ');
   return `
@@ -2679,9 +2704,38 @@ function countryHTML(f) {
       <button type="button" data-ghost="${f.i}" aria-pressed="${S.ghost?.f === f}">${S.ghost?.f === f ? 'Hide true size' : 'True size'}</button>
     </div>
     <div class="tabs" role="tablist" aria-label="Country details">${TAB_EDGE(-1)}
-      ${TABS.map(([id, label]) => `<button type="button" role="tab" id="tab-${id}" aria-controls="panel-${id}" aria-selected="${S.tab === id}" tabindex="${S.tab === id ? 0 : -1}"><span>${label}${tabNote(panels[id])}</span></button>`).join('')}${TAB_EDGE(1)}
+      ${TABS.map(([id, label]) => `<button type="button" role="tab" id="tab-${id}" aria-controls="panel-${id}" aria-selected="${S.tab === id}" tabindex="${S.tab === id ? 0 : -1}"><span>${label}${S.tab === id ? tabNote(shown) : ''}</span></button>`).join('')}${TAB_EDGE(1)}
     </div>
-    ${TABS.map(([id]) => `<div role="tabpanel" id="panel-${id}" aria-labelledby="tab-${id}" tabindex="0"${S.tab === id ? '' : ' hidden'}>${panels[id]}</div>`).join('')}`;
+    ${TABS.map(([id]) => `<div role="tabpanel" id="panel-${id}" aria-labelledby="tab-${id}" tabindex="0"${S.tab === id ? '' : ' hidden data-lazy'}>${S.tab === id ? shown : ''}</div>`).join('')}`;
+}
+// A tab holding one line only says so in its name for screen readers: a section that failed is not an empty one.
+const tabNote = h => {
+  const only = /^\s*<p class="(empty|note|empty failed)">(?!Loading)[^<]*<\/p>\s*$/.exec(h);
+  return only ? `<span class="sr">, ${only[1].endsWith('failed') ? 'did not load' : 'nothing to show'}</span>` : '';
+};
+// The open country's other tabs, as functions that make them: built on first show (setTab) or one per idle moment,
+// so opening a country makes one tab, not nine.
+let lazyPanels = null, idling = false;
+function buildPanel(id) {
+  const make = lazyPanels?.[id], panel = $(`#panel-${id}`);
+  if (!make) return;
+  lazyPanels[id] = null;
+  if (!panel?.hasAttribute('data-lazy')) return;
+  const html = make();
+  panel.innerHTML = html;
+  panel.removeAttribute('data-lazy');
+  $(`#tab-${id} > span`).insertAdjacentHTML('beforeend', tabNote(html));
+}
+function buildIdle() {
+  if (idling) return;
+  idling = true;
+  const next = () => {
+    const id = TABS.map(t => t[0]).find(t => lazyPanels?.[t]);
+    if (!id) { idling = false; return; }
+    buildPanel(id);
+    (window.requestIdleCallback || (f => setTimeout(f, 50)))(next);
+  };
+  (window.requestIdleCallback || (f => setTimeout(f, 50)))(next);
 }
 
 // A point on the map: what the current map type says there, its height or depth, and the country it is in.
@@ -2904,6 +2958,7 @@ function renderInfo() {
   // The phone sheet's set height: not for the short picker of a comparison's second country, which leaves the globe the room.
   box.classList.toggle('country', S.sel?.kind === 'country' || (S.sel?.kind === 'compare' && !!S.sel.obj.b));
   setPlaceholder();
+  lazyPanels = null;
   if (!S.sel) {
     // The phone sheet slides away: a copy of it does, as the panel itself goes at once and the globe takes the room.
     if (!box.hidden && narrow() && !still()) {
@@ -2932,13 +2987,17 @@ function renderInfo() {
   const keep = S.sel.obj === lastShown && k !== 'list' ? {
     scroll: box.scrollTop,
     more: [...box.querySelectorAll('button.more[aria-expanded="true"]')].map(b => b.dataset.key),
-    open: [...box.querySelectorAll('#infoBody details')].map(d => [d.open, d.firstElementChild.textContent])
+    open: [...box.querySelectorAll('#infoBody details')].map(d => [d.open, d.firstElementChild.textContent]),
+    built: [...box.querySelectorAll('[role="tabpanel"]:not([data-lazy])')].map(p => p.id.slice(6))
   } : null;
   if (!keep) box.style.minHeight = ''; // a new item starts at its own height (setTab)
   if (S.sel.obj !== lastShown) retryFailed(); // a newly opened panel (not a redraw) asks again for files that failed
   CHARTS.clear();
   $('#infoBody').innerHTML = k === 'country' ? countryHTML(S.sel.obj) : k === 'list' ? listHTML(S.sel.obj)
     : k === 'compare' ? compareHTML(S.sel.obj) : k === 'point' ? pointHTML(S.sel.obj) : hotHTML(S.sel.obj);
+  // A redraw rebuilds the tabs that were built, so their open sections and lists are kept below.
+  if (keep) for (const id of keep.built) buildPanel(id);
+  if (lazyPanels) buildIdle();
   document.title = `${$('#infoTitle').textContent} - Borderline Interesting`; // history, bookmarks and open tabs can be told apart
   if (box.hidden) {
     box.hidden = false;
@@ -2973,7 +3032,9 @@ function setTab(id, focus) {
   S.tab = id;
   if (changed) history.replaceState(history.state, '', urlFor(hashFor(S.sel?.kind, S.sel?.obj))); // a reload or a link opens this tab; Back does not step through tabs
   if (id === 'security' && !secPhotos) loadSecPhotos(); // redraws the panel when the photos arrive
+  if (id === 'security' && !security) loadSecurity();
   if (S.sel?.kind === 'country' && S.sel.obj.d.iso3) tabFiles(id); // likewise
+  buildPanel(id);
   // Beside the globe the panel keeps the tallest height it has had for this country, so it does not jump between tabs.
   // (The phone sheet has a set height.)
   const box = $('#info');
@@ -3282,6 +3343,16 @@ function syncTypeControls() {
   syncPlaces();
 }
 
+// A map type's own data (the Atlas's rivers, lakes and cities), asked for once; start() asks for the entry map's early.
+function loadOverlay(mt, api) {
+  if (!mt.overlay || mt.overlay.loading) return;
+  mt.overlay.loading = Promise.resolve().then(() => mt.overlay.load(api)).then(() => { mt.overlay.ready = true; draw(); })
+    .catch(e => {
+      console.warn(e);
+      mt.overlay.loading = null;
+      if (S.map === mt.id) $('#mapAbout').textContent = 'That map did not load. Check your connection and choose it again.';
+    });
+}
 // Switches the map type: tiles, overlays, legend, corner credit and the address.
 function setMapType(id, { url = true } = {}) {
   // A map type's module comes the first time it is chosen; the switch happens when it arrives, unless another map
@@ -3311,14 +3382,7 @@ function setMapType(id, { url = true } = {}) {
   mt.setup?.(api);
   syncTypeControls();
   writeCredit(); // after setup, which can change what onMap names
-  if (mt.overlay && !mt.overlay.loading) {
-    mt.overlay.loading = Promise.resolve().then(() => mt.overlay.load(api)).then(() => { mt.overlay.ready = true; draw(); })
-      .catch(e => {
-        console.warn(e);
-        mt.overlay.loading = null;
-        if (S.map === mt.id) $('#mapAbout').textContent = 'That map did not load. Check your connection and choose it again.';
-      });
-  }
+  loadOverlay(mt, api);
   renderLegend();
   layoutChrome();
   zoomLimit();
@@ -3868,8 +3932,12 @@ async function start() {
   drawSphere();
   // A link to a map type other than the entry one: its module comes with the map data, so the first frame is that map.
   const linked = loadType(new URLSearchParams(location.search).get('map')).catch(() => {});
+  // The map lettering comes while the map data loads, and the entry map's own data while that is prepared: on a slow
+  // connection the large overlay would otherwise share the bandwidth with the map data the first frame needs.
+  Promise.all(MAP_FACES.map(f => document.fonts?.load(f))).then(draw, () => {});
+  const entry = mapType(new URLSearchParams(location.search).get('map') || DEFAULT_MAP);
   try {
-    await load();
+    await load(() => { if (!entry.later) loadOverlay(entry, overlayApi(center())); });
     await linked;
   } catch (err) {
     console.error(err);
@@ -3900,7 +3968,6 @@ async function start() {
   addEventListener('load', () => { remeasure(); refreshCanvas(); });
   window.visualViewport?.addEventListener('resize', remeasure);
   if (debug) debugBox();
-  Promise.all(MAP_FACES.map(f => document.fonts?.load(f))).then(draw, () => {});
 }
 
 start();
