@@ -5,8 +5,9 @@
 // markers, labels) at every zoom, from the whole globe down to a street.
 //
 // A source is { id, url(z, x, y) | url: 'https://…/{z}/{x}/{y}.png', scheme: 'xyz' (Web Mercator, default)
-// | 'geo' (lon/lat, two tiles across at level 0), tileSize, minZoom, maxZoom, load(url, tile) }.
+// | 'geo' (lon/lat, two tiles across at level 0), tileSize, minZoom, maxZoom, load(url, tile), backdrop }.
 // `load` is optional: a Promise of an image, canvas or ImageBitmap (elevation tiles are coloured in a worker).
+// `backdrop` is optional true: a layer drawn only once another layer has a tile to draw (the polar caps).
 
 const D2R = Math.PI / 180;
 const MERC_LAT = 85.0511287798;
@@ -342,7 +343,9 @@ export function tileLayer(canvas, { onChange = () => {} } = {}) {
       gl.activeTexture(gl.TEXTURE0);
       for (const n of ['a_pos', 'a_uv', 'a_front']) gl.enableVertexAttribArray(loc[n]);
 
-      let loading = 0, failing = 0; // failing: wanted tiles that failed and will be asked for again
+      // failing: wanted tiles that failed and will be asked for again; gaveUp: those left blank after the last try.
+      let loading = 0, failing = 0, gaveUp = 0;
+      const lists = [];
       for (const { src, opacity = 1 } of layers) {
         if (opacity <= 0) continue;
         const z = levelFor(src, v);
@@ -356,20 +359,27 @@ export function tileLayer(canvas, { onChange = () => {} } = {}) {
           if (t.state === 'ready') { top.push(t); continue; }
           if (t.state !== 'error') loading++;
           else if (t.tries < RETRIES) failing++;
+          else gaveUp++;
           // Not loaded yet: the nearest loaded coarser tile stands in.
           for (let d = 1; d <= w.z; d++) {
             const a = cache.get(keyOf(src, w.z - d, w.x >> d, w.y >> d));
             if (a?.state === 'ready') { a.used = frame; under.set(keyOf(src, a.z, a.x, a.y), a); break; }
           }
         }
-        for (const t of [...[...under.values()].sort((a, b) => a.z - b.z), ...top]) drawTile(t, t.z < 3 ? 32 : t.z < 6 ? 16 : 6, v, opacity);
+        lists.push({ src, opacity, tiles: [...[...under.values()].sort((a, b) => a.z - b.z), ...top] });
       }
+      // blank: no layer has a tile to draw yet. A backdrop source (the polar caps, made locally) waits for the map it
+      // sits under: alone on the bare globe it reads as a glitch.
+      const blank = !lists.some(l => !l.src.backdrop && l.tiles.length);
+      for (const l of lists) if (!(blank && l.src.backdrop)) for (const t of l.tiles) drawTile(t, t.z < 3 ? 32 : t.z < 6 ? 16 : 6, v, l.opacity);
       for (const n of ['a_pos', 'a_uv', 'a_front']) gl.disableVertexAttribArray(loc[n]);
       prune();
       pump();
       evict();
-      return { loading, failed: failing };
+      return { loading, failed: failing, gaveUp, blank };
     },
+    // Forgets the tiles given up on, so the next frame asks for them again.
+    retry() { for (const [k, t] of cache) if (t.state === 'error' && t.tries >= RETRIES) cache.delete(k); },
     // Drops one source's tiles (its colours changed, e.g. with the theme).
     forget(id) { for (const [k, t] of cache) if (t.src.id === id) { if (t.tex) gl.deleteTexture(t.tex); cache.delete(k); } }
   };

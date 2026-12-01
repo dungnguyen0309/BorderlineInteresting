@@ -101,7 +101,7 @@ const NIGHT = () => source('gibs-blackmarble-2016', () => ({ maxZoom: 8, url: `$
 // Under Black Marble, so the caps beyond 85° are not a pale disc of the sea colour: its black sea in the north, and
 // the flat blue it gives Antarctica (#2b3355) in the south. Two rows over the whole height of a level-0 tile.
 const NIGHT_CAPS = pixels('#000', '#2b3355');
-const NIGHT_CAP = { id: 'photo-night-caps', scheme: 'geo', maxZoom: 0, url: () => '', load: () => Promise.resolve(NIGHT_CAPS) };
+const NIGHT_CAP = { id: 'photo-night-caps', scheme: 'geo', maxZoom: 0, backdrop: true, url: () => '', load: () => Promise.resolve(NIGHT_CAPS) };
 
 // One day: NOAA-20 from its first day, Terra before it. `domain` is NASA's list of days with an image ([from, to] pairs).
 const N20 = {
@@ -645,7 +645,9 @@ async function query([lon, lat], api) {
   const res = band === 's2' ? 10 : 500, enlarged = band === 'bm' ? s.m < 250 : s.enlarged;
   const closer = photo ? [['Closer in', `${photo.name}, ${photo.kind || AIR}: ${photo.detail}`]] : [];
   // Neither mosaic photographs the open sea. Below 1500 m it is open ocean; shallower water may be coast or a lake.
-  const h = await elevationAt(lon, lat).catch(() => 0);
+  const h = await elevationAt(lon, lat).catch(() => null);
+  // Depth unknown: whether this is open sea cannot be told, so no date or detail is given (the Height row says it did not load).
+  if (h == null) return [['Imagery', what], ...closer];
   if (h < -1500) return [['Imagery', what], ['Taken', `Not photographed: ${SEA[band]}`], ['Detail', 'No photographic detail at sea']];
   if (band === 's2' && (lat > 84 || lat < -60)) when += '. Sentinel-2 does not image much of the polar ice, which EOX fills in, so this may not be a photograph';
   if (h < -50) when += `. If this is open sea, it is not a photograph: ${SEA[band]}`;

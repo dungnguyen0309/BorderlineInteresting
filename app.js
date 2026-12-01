@@ -2,7 +2,7 @@
 import { tileLayer } from './maps/engine.js';
 import { MAP_TYPES, GROUP_ORDER, mapType, loadType, label } from './maps/types.js';
 import { elevationAt } from './maps/relief.js';
-import { drawFlags } from './maps/flags.js';
+import { drawFlags, retryFlags } from './maps/flags.js';
 import { MAP_FONT, MAP_FACES, CAPS_TRACKING, textWidth } from './maps/fonts.js';
 
 const $ = s => document.querySelector(s);
@@ -107,13 +107,28 @@ let scales = {}, ranks = {};
 
 // ---------- data ----------
 
+// A request that stops answering is ended after 20 s without a byte, so its caller's failure path runs. One that
+// keeps delivering on a slow connection is left to finish: the limit is on the silence, not on the whole download.
+const STALL = 20000;
+function fetchLive(u, opts) {
+  const ac = new AbortController();
+  let t = 0;
+  const beat = () => { clearTimeout(t); t = setTimeout(() => ac.abort(), STALL); };
+  beat();
+  return fetch(u, { ...opts, signal: ac.signal }).then(r => {
+    if (!r.ok || !r.body || !window.TransformStream) clearTimeout(t);
+    if (!r.ok) throw Object.assign(new Error(`${u} returned ${r.status}`), { status: r.status });
+    return !r.body || !window.TransformStream ? r : new Response(r.body.pipeThrough(new TransformStream({ transform(c, out) { beat(); out.enqueue(c); }, flush() { clearTimeout(t); } })));
+  }, e => { clearTimeout(t); throw e; });
+}
+const getJSON = (u, opts) => fetchLive(u, opts).then(r => r.json());
+
 async function load() {
-  const get = u => fetch(u).then(r => { if (!r.ok) throw new Error(`${u} returned ${r.status}`); return r.json(); });
   // The light map is optional: if it fails, the detailed one is drawn while moving too.
-  const lightMap = fetch(MAP_URL_LO).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  const lightMap = getJSON(MAP_URL_LO).catch(() => null);
   // Name positions, one per shape of MAP_URL in its order; optional too: without them names go on the centroid.
-  const labelData = fetch('data/labels.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
-  [topo, info, hot, blocs] = await Promise.all([MAP_URL, 'data/countries.json', 'data/hotspots.json', 'data/blocs.json'].map(get));
+  const labelData = getJSON('data/labels.json').catch(() => null);
+  [topo, info, hot, blocs] = await Promise.all([MAP_URL, 'data/countries.json', 'data/hotspots.json', 'data/blocs.json'].map(u => getJSON(u)));
   const lab = await labelData;
 
   // The preparation yields to input every 40 ms (as loadHi does), so no one task holds the page for long on a slow phone.
@@ -579,7 +594,7 @@ function loadHi() {
   // The preparation yields to input every 40 ms, so the first deep zoom does not freeze the page.
   let since = performance.now();
   const breathe = async () => { if (performance.now() - since > 40) { await new Promise(r => setTimeout(r)); since = performance.now(); } };
-  hiLoad ||= fetch(MAP_URL_HI).then(r => (r.ok ? r.json() : Promise.reject(new Error(`${MAP_URL_HI} returned ${r.status}`)))).then(async t => {
+  hiLoad ||= getJSON(MAP_URL_HI).then(async t => {
     const obj = t.objects.countries;
     const gs = topojson.feature(t, obj).features;
     const key = g => g.id ?? g.properties.name, used = new Set(), byKeyHi = d3.group(gs, key);
@@ -618,21 +633,34 @@ function moving() {
   S.moving = true;
   clearTimeout(idleTimer);
   if (S.gesture) return; // no full-detail redraw until the finger or button is released
-  idleTimer = setTimeout(() => { S.moving = false; draw(); }, 140);
+  idleTimer = setTimeout(() => { S.moving = false; retryMap(); draw(); viewUrl(); }, 140);
+}
+// Tiles and flags given up on are asked for again when the map is moved or chosen and when the connection returns;
+// so are the country codes the Flags map needs.
+function retryMap() {
+  tiles?.retry();
+  retryFlags();
+  if (atlas?.failed && mapType(S.map).flags) loadAtlas().then(draw);
 }
 
-// Tiles still loading mark the globe busy (after 400 ms, so a fast connection never flashes it); tiles that failed
-// and are being tried again get a line in the status box. The DOM is touched only when either state changes.
-let busyTimer = 0, tilesFailed = false;
-const TILE_FAIL = 'Some map tiles did not load. Trying again.';
-function tileState({ loading = 0, failed = 0 } = {}) {
-  if (loading && !busyTimer && !canvas.hasAttribute('aria-busy')) busyTimer = setTimeout(() => { busyTimer = 0; canvas.setAttribute('aria-busy', 'true'); }, 400);
-  else if (!loading && (busyTimer || canvas.hasAttribute('aria-busy'))) { clearTimeout(busyTimer); busyTimer = 0; canvas.removeAttribute('aria-busy'); }
-  if (!!failed === tilesFailed) return;
-  tilesFailed = !!failed;
-  const st = $('#status');
-  if (failed && !st.textContent) st.textContent = TILE_FAIL;
-  else if (!failed && st.textContent === TILE_FAIL) st.textContent = '';
+// Tiles or flags still loading mark the globe busy (after 400 ms, so a fast connection never flashes it), and say so
+// in the status box while the map is blank without them. Those that failed keep a line there for as long as they are
+// missing: first while they are tried again, then with what brings them back. The line never replaces another message.
+let busyTimer = 0, tileNote = '', tileLast = {};
+function tileState(s = tileLast) {
+  const { loading = 0, failed = 0, gaveUp = 0, blank = false, flags = null } = tileLast = s;
+  const wait = loading || flags?.pending;
+  if (wait && !busyTimer && !canvas.hasAttribute('aria-busy')) busyTimer = setTimeout(() => { busyTimer = 0; canvas.setAttribute('aria-busy', 'true'); tileState(); }, 400);
+  else if (!wait && (busyTimer || canvas.hasAttribute('aria-busy'))) { clearTimeout(busyTimer); busyTimer = 0; canvas.removeAttribute('aria-busy'); }
+  const busy = canvas.hasAttribute('aria-busy');
+  const want = failed ? 'Some map tiles did not load. Trying again.'
+    : gaveUp ? 'Some map tiles did not load. Move the map to retry.'
+    : flags?.failed ? `${flags.all ? 'The' : 'Some'} flags did not load. Move the map to retry.`
+    : busy && flags?.pending ? 'Loading flags…' : busy && loading && blank ? 'Loading map tiles…' : '';
+  if (!want && !tileNote) return;
+  const st = $('#status'), cur = st.textContent;
+  if (cur !== want && (!cur || cur === tileNote)) st.textContent = want;
+  tileNote = want;
 }
 
 // The sea colour under the tiles, as 0-1 RGBA for WebGL.
@@ -733,7 +761,8 @@ function render() {
   const stack = tiles ? mt.layers({ k: S.k, dark }).filter(l => l.opacity !== 0) : [];
   writeCredit();
   const raster = stack.length > 0;
-  tileState(tiles?.render(stack, { rotate: proj.rotate(), scale: proj.scale(), translate: proj.translate(), sea: raster ? seaColour() : null }));
+  const tileNow = tiles?.render(stack, { rotate: proj.rotate(), scale: proj.scale(), translate: proj.translate(), sea: raster ? seaColour() : null });
+  let flagsNow = null;
   // A colouring makes the map thematic: every country is filled opaque (the data, or flat neutral land), so one class
   // is one colour on every map type. Otherwise fills go only where the map type is the country map itself, and
   // borders until the tiles' own borders are detailed enough.
@@ -780,9 +809,12 @@ function render() {
   if (mt.flags) {
     const narrow = fast;
     if (!S.moving) { proj.clipAngle(90); if (fast) fast = fastView(c, 90); }
-    drawFlags(ctx, flagItems(seen, shape), flagBounds(c), x => paint(x, 'clip'), draw, S.moving);
+    flagsNow = drawFlags(ctx, flagItems(seen, shape), flagBounds(c), x => paint(x, 'clip'), draw, S.moving);
+    // Without the country codes (atlas.json) no flag can be drawn at all.
+    if (!atlas) flagsNow.pending = 1; else if (atlas.failed) flagsNow.failed = flagsNow.all = 1;
     proj.clipAngle(clip); fast = narrow;
   }
+  tileState({ ...tileNow, flags: flagsNow });
   if (S.layers.has('contested') && (!raster || S.k < 40)) contested.forEach(fillContested);
   if (drawLines) {
     // Over tiles the borders get a light halo, so they read on dark relief and pale streets alike.
@@ -1061,13 +1093,20 @@ function bottomBand() {
 let cardH = 52;
 // layoutChrome's values go on the elements that use them: one changed on :root restyles every element on the page,
 // an open list's thousand rows included. A new style.css rule that uses one of them needs its selector added here.
-const VARS = { '--dock': '#controls, .zoom, #hint, #ghostCard, #attrib', '--legend-h': '#controls', '--hint-top': '#hint', '--free-x': '#hint, #ghostCard', '--free-w': '#hint, #ghostCard' };
+const VARS = { '--dock': '#controls, .zoom, #hint, #ghostCard, #attrib', '--info-h': '#legendCard', '--legend-h': '#controls', '--hint-top': '#hint', '--free-x': '#hint, #ghostCard', '--free-w': '#hint, #ghostCard' };
 const setVar = (name, v) => { for (const e of document.querySelectorAll(VARS[name])) e.style.setProperty(name, v); };
 function layoutChrome() {
   document.body.classList.toggle('has-info', !$('#info').hidden);
   document.body.classList.toggle('ctl-open', narrow() && !!$('#controls details[open]'));
   // Mid widths: an open control section and the side panel cannot both fit beside the globe, so the panel folds to its title bar.
   document.body.classList.toggle('ctl-fold', !narrow() && S.h > 500 && !$('#info').hidden && !!$('#controls details[open]') && S.w - 306 - 388 < 360);
+  // Phones: the key of a chosen map type or colouring stays, folded, on the top edge of the half-height sheet (style.css).
+  // Not the plain Atlas key, which waits under Map; nor over a list, which is its own key, a tall sheet, or true size,
+  // which needs the room; nor under 610px of height, where the bar would leave the globe less than 120px.
+  document.body.classList.toggle('key-dock', narrow() && S.h >= 610 && !!S.sel && S.sel.kind !== 'list' && !S.ghost
+    && !$('#info').classList.contains('tall') && (S.map !== DEFAULT_MAP || colourMode() !== 'none'));
+  const sheet = narrow() ? shown($('#info')) : null; // measured with key-dock set: the docked key, opened, folds the sheet
+  setVar('--info-h', (sheet ? S.h - sheet.top : 0) + 'px');
   let dock = 0;
   if (narrow()) for (const e of [shown($('#info')), shown($('#legendCard'))]) if (e) dock = Math.max(dock, S.h - e.top);
   setVar('--dock', dock + 'px');
@@ -1348,7 +1387,8 @@ function fitK(geo, anchor) {
 function view(kind, obj) {
   if (kind === 'country') return { at: obj.coreAt, k: fitK(obj.core, obj.coreAt) };
   if (kind === 'compare') {
-    if (!obj.b) return view('country', obj.a);
+    // Touch screens pull back to a third while the second country is picked, so the neighbours are large enough to tap.
+    if (!obj.b) { const v = view('country', obj.a); return narrow() || coarse ? { at: v.at, k: Math.max(1, v.k / 3) } : v; }
     const at = d3.geoCentroid({ type: 'MultiPoint', coordinates: [obj.a.coreAt, obj.b.coreAt] });
     return { at, k: fitK({ type: 'GeometryCollection', geometries: [obj.a.core, obj.b.core] }, at) };
   }
@@ -1364,9 +1404,26 @@ function urlFor(hash) {
   if (S.map !== DEFAULT_MAP) q.set('map', S.map);
   // The map type's own settings (a day, a period), so a link or a reload shows the same map.
   for (const [k, v] of Object.entries(mapType(S.map).params?.() || {})) if (v != null) q.set(k, v);
+  // What a reload or a copied link brings back: the country's tab, the list's order, or the bare globe's view.
+  if (S.sel?.kind === 'country' && S.tab !== 'overview') q.set('tab', S.tab);
+  if (S.sel?.kind === 'list' && listSort(S.sel.obj) !== 'value') q.set('sort', listSort(S.sel.obj));
+  if (!S.sel && viewText()) q.set('view', viewText());
   // @ and , stay readable, so a point's link reads #@24.0000,45.0000 (fromUrl decodes either form).
-  return location.pathname + (q.size ? '?' + q : '') + (hash ? '#' + encodeURIComponent(hash).replace(/%40/g, '@').replace(/%2C/g, ',') : '');
+  return location.pathname + (q.size ? '?' + String(q).replace(/%2C/g, ',') : '') + (hash ? '#' + encodeURIComponent(hash).replace(/%40/g, '@').replace(/%2C/g, ',') : '');
 }
+// The globe's view as lon,lat,zoom; empty at the opening view, which needs no address.
+const viewText = () => {
+  const [lon, lat] = center(), v = [+(((lon + 180) % 360 + 360) % 360 - 180).toFixed(2), +lat.toFixed(2), +S.k.toPrecision(3)].join(',');
+  return v === `${HOME[0]},${HOME[1]},1` ? '' : v;
+};
+// It goes in the address once the globe has rested, a few writes a second at most (Safari allows 100 in 30 s).
+let viewTimer = 0;
+function viewUrl() {
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(() => { if (!S.sel) history.replaceState(history.state, '', urlFor('')); }, 400);
+}
+// A list of groups has no "Lowest first".
+const listSort = o => (o.sort === 'asc' && !info.indicators[S.mode] ? 'value' : o.sort || 'value');
 const isoOf = f => f.d.iso3 || f.key;
 const hashFor = (kind, obj) => (!obj ? '' : kind === 'list' ? 'list' : kind === 'country' ? isoOf(obj)
   : kind === 'compare' ? ['compare', isoOf(obj.a), obj.b && isoOf(obj.b)].filter(Boolean).join('-') : obj.id);
@@ -1376,6 +1433,8 @@ function select(kind, obj, { fly = false, push = true, focus = false, state = nu
   // Under the UN filter a non-member cannot be the second country (it may arrive from a link).
   if (kind === 'compare' && obj.b && !inScope(obj.b)) obj = { a: obj.a, b: null };
   const prev = S.sel?.obj;
+  // A comparison keeps one history entry while its second country is picked or changed: Back leaves it in one step.
+  const sameA = kind === 'compare' && S.sel?.kind === 'compare' && prev.a === obj.a;
   // Read before the panel re-renders: only a close from inside the panel sends focus back to the opener.
   const fromPanel = $('#info').contains(document.activeElement) || document.activeElement === document.body;
   if (obj && !S.sel && document.activeElement !== document.body) S.returnFocus = document.activeElement;
@@ -1391,10 +1450,12 @@ function select(kind, obj, { fly = false, push = true, focus = false, state = nu
   const url = urlFor(hashFor(kind, obj));
   // No new entry when the address would not change (picking the same second country again). A new selection
   // replacing the entry gets its own state; a redraw or a Back/Forward keeps what the entry already holds.
-  if (push && obj !== prev && url !== location.pathname + location.search + location.hash) history.pushState(own, '', url);
+  if (push && !sameA && obj !== prev && url !== location.pathname + location.search + location.hash) history.pushState(own, '', url);
   else history.replaceState(push && obj !== prev ? own : { ...(history.state || {}), ...(own || {}) }, '', url);
   // Phones and mid-size screens can't show the open control sections next to the info panel.
   if (obj && (narrow() || S.w < 1180)) for (const d of $('#controls').querySelectorAll('details[open]')) d.open = false;
+  // Nor, on phones, under an open key: it folds to its bar, or a docked key would hold the new panel down to its title bar.
+  if (obj && obj !== prev && narrow()) $('#legendCard details[open]')?.removeAttribute('open');
   renderInfo();
   if (wasFold !== foldKey()) renderLegend();
   layoutChrome();
@@ -1612,6 +1673,8 @@ function search(text) {
   // Loose matches (inside a word, or a typo) only when nothing matches from the start of a word:
   // "congo" should not bring up Mongolia once Congo itself is found.
   if (all.some(h => h.key <= 5)) all = all.filter(h => h.key <= 5);
+  // While comparing, the box picks the second country: countries that can be compared come before places ("Korea").
+  if (S.sel?.kind === 'compare') all.sort((a, b) => !compareTarget(a.kind, a.obj) - !compareTarget(b.kind, b.obj));
   const hits = all.filter(h => h.kind !== 'country' || inScope(h.obj));
   return { hits: hits.slice(0, 8), hidden: all.length - hits.length };
 }
@@ -1713,14 +1776,33 @@ const TABS = [
 ];
 
 // Names, codes, trends, age pyramid and economy mix: data/atlas.json, fetched the first time it is needed.
-let atlas = null, atlasLoad = null;
-function loadAtlas() {
-  atlasLoad ||= fetch('data/atlas.json')
-    .then(r => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
-    .catch(() => ({ countries: {}, years: [0, 0], failed: true }))
-    .then(a => { atlas = a; if (S.sel?.kind === 'country' || S.sel?.kind === 'compare') lateRender(); });
-  return atlasLoad;
+// Every file a panel reads is loaded through panelFile: asked for once; a failure (a bad answer, or no answer for
+// 20 s) is kept as { failed: true }, never as an empty file, and asked for again by retryFailed: with the next
+// panel opened and when the connection returns. kinds: the panels redrawn when the file arrives.
+const failedFiles = new Set();
+function panelFile(get, set, empty = {}, kinds = ['country']) {
+  let wait = null;
+  const load = () => {
+    load.asked = true;
+    failedFiles.delete(load);
+    return (wait ||= get().catch(e => { console.warn(e); return { ...empty, failed: true }; }).then(d => {
+      if (d.failed) { wait = null; failedFiles.add(load); }
+      set(d);
+      if (kinds.includes(S.sel?.kind)) lateRender();
+    }));
+  };
+  return load;
 }
+function retryFailed() { for (const load of [...failedFiles]) load(); }
+// A read that failed is said, with what it was and how to get it again: never an empty section or "No data".
+const AND = new Intl.ListFormat('en-GB');
+function notLoaded(parts, panel = 'the country') {
+  const lost = parts.filter(Boolean);
+  return lost.length ? `<p class="empty failed">${esc(cap(AND.format(lost)))} did not load. Open ${panel} again to retry.</p>` : '';
+}
+
+let atlas = null;
+const loadAtlas = panelFile(() => getJSON('data/atlas.json'), a => { atlas = a; }, { countries: {}, years: [0, 0] }, ['country', 'compare']);
 
 // ---------- charts (SVG strings; hover is handled in bind) ----------
 
@@ -1861,19 +1943,15 @@ function mixBar(items, rest, label) {
 // Overview, institutions, religion and divisions live in their own file, fetched the first time a country opens.
 // Photos of each country (nature, culture, cities, getting around) from Wikimedia Commons, chosen through
 // Wikidata by scripts/build_photos.py; fetched while idle (prefetchPhotos) and read the first time a panel needs them.
-let photos = null, photosLoad = null;
+let photos = null;
 // The idle prefetch (see start) only fetches the text, at low priority; it is read into objects when a panel first
 // needs it, so the entry screen does not pay for parsing 1.5 MB.
 let photoText = null;
-const prefetchPhotos = () => { if (!photosLoad) photoText ||= fetch('data/photos.json', { priority: 'low' }).then(r => (r.ok ? r.text() : null)).catch(() => null); };
-function loadPhotos() {
-  photosLoad ||= (photoText || Promise.resolve(null))
-    .then(t => t ?? fetch('data/photos.json').then(r => (r.ok ? r.text() : Promise.reject(new Error(r.status)))))
-    .then(t => JSON.parse(t))
-    .catch(() => { photosLoad = photoText = null; return { countries: {}, failed: true }; }) // the next country opened asks again
-    .then(p => { photos = p; if (S.sel?.kind === 'country') lateRender(); });
-  return photosLoad;
-}
+const prefetchPhotos = () => { if (!loadPhotos.asked) photoText ||= fetchLive('data/photos.json', { priority: 'low' }).then(r => r.text()).catch(() => null); };
+const loadPhotos = panelFile(() => (photoText || Promise.resolve(null))
+  .then(t => t ?? fetchLive('data/photos.json').then(r => r.text()))
+  .then(t => JSON.parse(t))
+  .catch(e => { photoText = null; throw e; }), p => { photos = p; }, { countries: {} });
 const PHOTO_GROUPS = [['nature', 'Nature'], ['culture', 'Culture'], ['cities', 'Cities'], ['transport', 'Getting around']];
 // caption: only the historical plates keep a line under them (who drew them, and when); the button already says
 // it, so the line is hidden from screen readers. Thumbnails are Commons' 330px step (sharp at 3x in a 107px slot);
@@ -1887,11 +1965,8 @@ function photoButton(iso, g, i, p, label, caption = false) {
 }
 // Six photos (two rows), the first of each group leading, then the rest behind "Show all".
 function photosHTML(d) {
-  // After a failed load, a newly opened country (not a redraw of this one) asks again.
-  if (!photos || (photos.failed && lastShown !== S.sel?.obj)) loadPhotos();
-  if (!photos) return '';
-  if (photos.failed) return '<p class="empty">Photos did not load. Open the country again to retry.</p>';
-  const set = photos.countries[d.iso3];
+  if (!photos) loadPhotos();
+  const set = photos?.countries[d.iso3]; // a failed load is said once for the whole tab (countryHTML)
   if (!set) return '';
   const groups = PHOTO_GROUPS.filter(([g]) => set[g]?.length);
   if (!groups.length) return '';
@@ -1900,8 +1975,9 @@ function photosHTML(d) {
   return `<h3>Photos</h3>${capped(order.map(([g, i]) => photoButton(d.iso3, g, i, set[g][i], label[g])), 6, 'div', 'photos', 'photos')}`;
 }
 // The flag and the coat of arms (or emblem, or seal) at the head of Overview, from scripts/build_symbols.py. Loaded with
-// the first country opened; a failed load leaves them out.
-let symbols = null, symbolsLoad = null;
+// the first country opened.
+let symbols = null;
+const loadSymbols = panelFile(() => getJSON('data/symbols.json'), s => { symbols = s; }, { countries: {} });
 // The country's outline beside its flag: every part within about 3,000 km of the main one (so Indonesia keeps its
 // islands and France leaves French Guiana out), on an equal-area projection centred on it, so it is not stretched.
 function shapeSVG(f) {
@@ -1917,9 +1993,7 @@ function shapeSVG(f) {
     style="width:${Math.round(64 * ratio)}px" aria-hidden="true"><path d="${p.digits(1)(geo)}"/></svg><figcaption aria-hidden="true">Shape</figcaption></figure>`;
 }
 function symbolsHTML(d, f) {
-  symbolsLoad ||= fetch('data/symbols.json').then(r => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
-    .catch(() => ({ countries: {} }))
-    .then(s => { symbols = s; if (S.sel?.kind === 'country') lateRender(); });
+  if (!symbols) loadSymbols();
   const set = symbols?.countries[d.iso3] || [], shape = f ? shapeSVG(f) : '';
   if (!set.length && !shape) return '';
   return `<div class="symbols">${set.map((p, i) => `<figure class="${p.kind === 'Flag' ? 'flag' : 'arms'}">
@@ -1958,21 +2032,15 @@ function openPhoto(key) {
 
 // The People tab's wider picture, built by scripts/build_height.py, build_people_groups.py,
 // build_people_photos.py and build_history.py; any file may be missing, and its section is then left out.
-// A file that is not there (404) is left out quietly; one that failed to load is said, and asked for again with the
-// next country opened.
-let peopleData = null, peopleLoad = null;
+// A file that is not there (404) is left out quietly; one that failed to load is named (lost) in the tab's line.
+let peopleData = null;
 const FAILED = { failed: true };
-function loadPeople() {
-  peopleLoad ||= Promise.all(['height', 'ethnic', 'blood', 'photos', 'history'].map(n =>
-    fetch(`data/people/${n}.json`).then(r => (r.ok ? r.json() : r.status === 404 ? null : Promise.reject(new Error(r.status)))).catch(() => FAILED)))
-    .then(got => {
-      const [height, ethnic, blood, photos, history] = got.map(x => (x === FAILED ? null : x));
-      peopleData = { height, ethnic, blood, photos, history, failed: got.includes(FAILED) };
-      if (peopleData.failed) peopleLoad = null;
-      if (S.sel?.kind === 'country') lateRender();
-    });
-  return peopleLoad;
-}
+const PEOPLE = { height: 'height', ethnic: 'ethnic groups', blood: 'blood groups', photos: 'photos of daily life', history: 'the historical view' };
+const loadPeople = panelFile(() => Promise.all(Object.keys(PEOPLE).map(n => getJSON(`data/people/${n}.json`).catch(e => (e.status === 404 ? null : FAILED))))
+  .then(got => {
+    const names = Object.keys(PEOPLE), lost = names.filter((n, i) => got[i] === FAILED);
+    return { ...Object.fromEntries(names.map((n, i) => [n, got[i] === FAILED ? null : got[i]])), failed: lost.length > 0, lost: lost.map(n => PEOPLE[n]) };
+  }), p => { peopleData = p; });
 const qual = q => ({ '<': 'under ', '>': 'over ', '~': 'about ' })[q] || '';
 // A right-aligned column that mixes whole and one-decimal shares gives the whole ones an invisible ".0" (style.css),
 // so the units digits line up; the text itself still reads "44%".
@@ -2070,19 +2138,13 @@ function historyHTML(d) {
 }
 
 function peopleExtras(d) {
-  if (!peopleData || (peopleData.failed && lastShown !== S.sel?.obj)) loadPeople(); // a redraw does not ask again
+  if (!peopleData) loadPeople();
   if (!peopleData) return '';
-  return heightHTML(d) + ethnicHTML(d) + bloodHTML(d) + peoplePhotosHTML(d) + historyHTML(d) + (peopleData.failed ? NOT_LOADED : '');
+  return heightHTML(d) + ethnicHTML(d) + bloodHTML(d) + peoplePhotosHTML(d) + historyHTML(d);
 }
 
-let profiles = null, profilesLoad = null;
-function loadProfiles() {
-  profilesLoad ||= fetch('data/profiles.json')
-    .then(r => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
-    .catch(() => ({ countries: {}, failed: true }))
-    .then(p => { profiles = p; if (S.sel?.kind === 'country') lateRender(); });
-  return profilesLoad;
-}
+let profiles = null;
+const loadProfiles = panelFile(() => getJSON('data/profiles.json'), p => { profiles = p; }, { countries: {} });
 
 const cap = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
 function profilePanels(d) {
@@ -2092,12 +2154,13 @@ function profilePanels(d) {
     return { overview: wait, institutions: wait, religion: wait, divisions: wait };
   }
   const p = profiles.countries[d.iso3] || {};
-  const none = what => `<p class="empty">${profiles.failed ? 'This section did not load. Reload the page to try again.' : `No ${what} for ${esc(d.name)} in the sources used here.`}</p>`;
+  const none = (what, lost = what) => (profiles.failed ? notLoaded([lost]) : `<p class="empty">No ${what} for ${esc(d.name)} in the sources used here.</p>`);
   const dl = rows => `<dl class="facts">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
 
+  // A failed load is said once for the whole Overview (countryHTML).
   const overview = p.overview
     ? `<p class="lede">${esc(p.overview)}</p>`
-    : none('summary');
+    : profiles.failed ? '' : none('summary');
 
   const i = p.inst || {};
   const instRows = [];
@@ -2128,7 +2191,7 @@ function profilePanels(d) {
   const divisions = v
     ? `${dl([['First-level divisions', String(v.n)], ...(v.type ? [['Most common type', cap(v.type)]] : [])])}
        <ul class="divlist">${v.names.slice().sort(new Intl.Collator('en').compare).map(n => `<li>${esc(n)}</li>`).join('')}</ul>`
-    : none('division list');
+    : none('division list', 'the division list');
 
   return { overview, leaders, institutions, religion, divisions };
 }
@@ -2166,7 +2229,8 @@ const dl = rows => `<dl class="facts">${rows.filter(r => r[1] != null && r[1] !=
 // A map area that a country holds (Siachen Glacier) is part of the dispute, not a neighbour of anyone.
 const neighbours = f => f.nb.map(i => features[i]).filter(g => g.d.iso3 || !contested.some(c => c.feature === g.key && c.holder))
   .sort((a, b) => a.d.name.localeCompare(b.d.name));
-const NOT_LOADED = '<p class="empty">This section did not load. Reload the page to try again.</p>';
+// While atlas.json is on its way the figures that came with the map are shown, with this under them.
+const MORE_COMING = '<p class="empty">Loading the rest…</p>';
 // " since 1990": the first year any of the series has a value (many start after the data's first year).
 const sinceFrom = (y0, ...series) => {
   const i = d3.min(series.filter(Boolean), v => { const k = v.findIndex(x => x != null); return k < 0 ? undefined : k; });
@@ -2178,28 +2242,19 @@ const sinceYear = (...series) => sinceFrom(atlas.years[0], ...series);
 function groupChip(b, iso) {
   const role = b.role.get(iso) === 'partner' ? ` · ${b.partnerRole}` : '';
   const on = S.mode === b.id;
-  return `<button type="button" class="group" data-mode="${b.id}" aria-pressed="${on}" title="${on ? 'Stop colouring the map' : `Colour the map by ${esc(b.name)} membership`}"><span class="sw" aria-hidden="true"></span>${esc(b.name)}${esc(role)}</button>`;
+  // While the map is coloured by this group, the chip carries the country's own fill there (member, partner, or outside the UN filter).
+  const sw = colourMode() === b.id ? `<span class="sw" style="background:${fillFor()(byIso.get(iso))}" aria-hidden="true"></span>` : '';
+  return `<button type="button" class="group" data-mode="${b.id}" aria-pressed="${on}" title="${on ? 'Stop colouring the map' : `Colour the map by ${esc(b.name)} membership`}">${sw}${esc(b.name)}${esc(role)}</button>`;
 }
 
 // The Security tab's Factbook text, nuclear status and their sources: data/security.json from
 // scripts/build_security.py, fetched with the first country opened. The figures come from atlas.json (mil).
-let security = null, securityLoad = null;
-function loadSecurity() {
-  securityLoad ||= fetch('data/security.json')
-    .then(r => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
-    .catch(() => ({ countries: {}, nuclear: null, sources: [], failed: true }))
-    .then(s => { security = s; if (S.sel?.kind === 'country') lateRender(); });
-  return securityLoad;
-}
+let security = null;
+const loadSecurity = panelFile(() => getJSON('data/security.json'), s => { security = s; }, { countries: {}, nuclear: null, sources: [] });
 // Photos of the armed forces and of equipment in service: data/security-photos.json from
-// scripts/build_military_photos.py, fetched the first time the Security tab is shown; a failed load leaves them out.
-let secPhotos = null, secPhotosLoad = null;
-function loadSecPhotos() {
-  secPhotosLoad ||= fetch('data/security-photos.json')
-    .then(r => (r.ok ? r.json() : Promise.reject(new Error(r.status))))
-    .catch(() => ({ countries: {} }))
-    .then(p => { secPhotos = p; if (S.sel?.kind === 'country') lateRender(); });
-}
+// scripts/build_military_photos.py, fetched the first time the Security tab is shown.
+let secPhotos = null;
+const loadSecPhotos = panelFile(() => getJSON('data/security-photos.json'), p => { secPhotos = p; }, { countries: {} });
 // A two-column grid with a caption under each photo, six shown, then "Show all".
 const secPhotoGrid = (iso, g, list, key) => capped(list.map((p, i) => photoButton(iso, g, i, p, p.kind, `${p.title} · ${p.kind}`)), 6, 'div', 'photos secphotos', key);
 const OWNER = { USA: 'US', RUS: 'Russian' };
@@ -2230,7 +2285,7 @@ const sentence = s => cap(s).replace(/[^.!?)]$|[^.!?]\)$/, '$&.'); // "(VV)" get
 // alliances, bases and hot spots, then the Factbook's own text, folded.
 function securityHTML(d, a, ind) {
   if (!security) loadSecurity();
-  if (!atlas || !security) return '<p class="empty">Loading…</p>';
+  if (!atlas || !security) return d.v?.mil ? dl([ind('mil')]) + MORE_COMING : '<p class="empty">Loading…</p>';
   const iso = d.iso3, y0 = atlas.milYears?.[0] ?? 1990, m = a.mil || {};
   const last = s => { for (let i = (s?.length || 0) - 1; i >= 0; i--) if (s[i] != null) return [s[i], y0 + i]; return null; };
   const yv = (p, fmt) => p && `${fmt(p[0])} <span class="yr">${p[1]}</span>`;
@@ -2253,7 +2308,7 @@ function securityHTML(d, a, ind) {
   // A latest personnel figure of 0 follows years of real counts (Libya, Palestine): a gap in the estimates, not zero forces.
   const pers = last(m.pers);
   const forces = [['Personnel', pers?.[0] ? yv(pers, num) : null], ['Share of labour force', a.x?.milLab?.[0] ? xv('milLab', pct) : null]];
-  if (S.tab === 'security') loadSecPhotos();
+  if (S.tab === 'security' && !secPhotos) loadSecPhotos();
   const pics = secPhotos?.countries[iso] || {};
   const forcePics = pics.forces?.length ? secPhotoGrid(iso, 'forces', pics.forces, 'secForces') : '';
   if (forces.some(r => r[1]) || forcePics) out.push(`<h3>Armed forces</h3>${forces.some(r => r[1]) ? dl(forces) : ''}${forcePics}`);
@@ -2292,7 +2347,8 @@ function securityHTML(d, a, ind) {
   // Folded like Height in People; opened when it is all there is (Greenland: "no regular military forces").
   if (text.length) out.push(`<details class="sect"${out.length ? '' : ' open'}><summary>Forces and service</summary>${text.join('')}</details>`);
 
-  const failed = atlas.failed || security.failed ? NOT_LOADED : '';
+  const failed = notLoaded([...(atlas.failed ? ['the spending trend', 'forces figures', 'arms trade'] : []),
+    ...(security.failed ? ['nuclear status', 'notes on the forces'] : []), secPhotos?.failed && 'photos']);
   return out.length ? out.join('') + failed : failed || `<p class="empty">No security figures for ${esc(d.name)} in the sources used here.</p>`;
 }
 function countryHTML(f) {
@@ -2378,12 +2434,16 @@ function countryHTML(f) {
 
   // Places with no World Bank figures at all (Antarctica, Somaliland) get the one sentence, not a run of "No data".
   const bare = !d.v && !a.x && !a.pop && !a.gdp;
-  // atlas.json failed: keep the figures that came with the map, and say the rest did not load (not "No data").
-  const extras = d.iso3 ? peopleExtras(d) : '';
-  const peoplePanel = !atlas ? wait : atlas.failed ? `${noFigures}${d.v ? dl(people) : ''}${NOT_LOADED}${extras}` : bare ? (noFigures || (extras ? '' : '<p class="empty">No figures in the sources used here.</p>')) + extras : `${noFigures}${dl(people)}
+  // atlas.json on its way or failed: keep the figures that came with the map, and say the rest is loading or did
+  // not load (not "No data").
+  const extras = d.iso3 ? peopleExtras(d) : '', lostPeople = (d.iso3 && peopleData?.lost) || [];
+  const early = rows => (d.v ? `${dl(rows)}${MORE_COMING}` : wait);
+  const peoplePanel = !atlas ? early(people) + notLoaded(lostPeople) + extras
+    : atlas.failed ? `${noFigures}${d.v ? dl(people) : ''}${notLoaded(['other figures', 'the population trend', 'the age pyramid', ...lostPeople])}${extras}`
+    : (bare ? (noFigures || (extras ? '' : '<p class="empty">No figures in the sources used here.</p>')) + extras : `${noFigures}${dl(people)}
     <h3>Population${sinceYear(a.pop)}</h3>${trendChart([{ name: d.name, cls: 's1', values: a.pop }], big, `Population of ${d.name}${sinceYear(a.pop)}`, 'Population')}
-    <h3>Age and sex</h3>${a.pyr ? pyramidChart(a.pyr, a.pyrYear) : '<p class="empty">No data</p>'}${extras}`;
-  const economyPanel = !atlas ? wait : atlas.failed ? `${noFigures}${d.v ? dl(economy) : ''}${NOT_LOADED}` : bare ? (noFigures || '<p class="empty">No figures in the sources used here.</p>') : `${noFigures}${dl(economy)}
+    <h3>Age and sex</h3>${a.pyr ? pyramidChart(a.pyr, a.pyrYear) : '<p class="empty">No data</p>'}${extras}`) + notLoaded(lostPeople);
+  const economyPanel = !atlas ? early(economy) : atlas.failed ? `${noFigures}${d.v ? dl(economy) : ''}${notLoaded(['other figures', 'the GDP trend', 'the sector and electricity mixes'])}` : bare ? (noFigures || '<p class="empty">No figures in the sources used here.</p>') : `${noFigures}${dl(economy)}
     <h3>GDP${sinceYear(a.gdp)}, current US$</h3>${trendChart([{ name: d.name, cls: 's1', values: a.gdp?.map(v => (v == null ? null : v * 1e6)) }], v => '$' + big(v), `GDP of ${d.name}${sinceYear(a.gdp)}`, 'GDP')}
     <h3>Economy by sector${sector.year ? `, ${sector.year}` : ''}</h3>${sector.html}
     <h3>Electricity by source${power.year ? `, ${power.year}` : ''}</h3>${power.html}
@@ -2441,19 +2501,27 @@ function countryHTML(f) {
   // No "Names and codes" heading over a section holding only the status.
   const hasNames = codes.some(r => r[1] && r[0] !== 'Status');
   const panels = {
-    overview: symbolsHTML(d, f) + prof.overview + (facts.length ? `<h3>Key facts</h3>${dl(facts)}` : '') +
+    // One line for everything that failed, where the summary would start.
+    overview: symbolsHTML(d, f) + notLoaded([symbols?.failed && 'the flag and coat of arms', atlas?.failed && 'names and codes',
+      ...(profiles?.failed ? ['the summary', 'leaders'] : []), photos?.failed && 'photos']) +
+      prof.overview + (facts.length ? `<h3>Key facts</h3>${dl(facts)}` : '') +
       (prof.leaders ? `<h3>Leaders and system</h3>${prof.leaders}` : '') + links + photosHTML(d) +
-      (atlas?.failed ? NOT_LOADED : atlas && hasNames ? `<details class="sect"><summary>Names and codes</summary>${dl(codes)}</details>` : ''),
+      (atlas && !atlas.failed && hasNames ? `<details class="sect"><summary>Names and codes</summary>${dl(codes)}</details>` : ''),
     people: peoplePanel,
     economy: economyPanel,
     institutions: prof.institutions,
     security: securityHTML(d, a, ind),
     religion: prof.religion,
     divisions: prof.divisions,
-    geography: `${dl(geo)}${atlas?.failed ? NOT_LOADED : ''}<p class="note">Lengths are measured on a 1:50m map and usually come out shorter than official figures.${lengthsNote ? ' ' + esc(lengthsNote) : ''}</p>
+    geography: `${dl(geo)}${atlas?.failed ? notLoaded(['forest cover', 'CO₂ per person']) : ''}<p class="note">Lengths are measured on a 1:50m map and usually come out shorter than official figures.${lengthsNote ? ' ' + esc(lengthsNote) : ''}</p>
       ${nbs.length ? `<h3>Neighbours</h3><div class="chips">${nbs.map(countryButton).join('')}</div>` : ''}`
   };
 
+  // A tab holding one line only says so in its name for screen readers: a section that failed is not an empty one.
+  const tabNote = h => {
+    const only = /^\s*<p class="(empty|note|empty failed)">(?!Loading)[^<]*<\/p>\s*$/.exec(h);
+    return only ? `<span class="sr">, ${only[1].endsWith('failed') ? 'did not load' : 'nothing to show'}</span>` : '';
+  };
   // The key figures as one line under the subtitle; People and Economy give their years.
   const keyline = [d.capital && esc(d.capital), d.v?.pop && `${big(d.v.pop[0])} people`, d.v?.gdppc && `${FMT.usd(d.v.gdppc[0])} per person`].filter(Boolean).join(' · ');
   return `
@@ -2467,7 +2535,7 @@ function countryHTML(f) {
       <button type="button" data-ghost="${f.i}" aria-pressed="${S.ghost?.f === f}">${S.ghost?.f === f ? 'Hide true size' : 'True size'}</button>
     </div>
     <div class="tabs" role="tablist" aria-label="Country details">${TAB_EDGE(-1)}
-      ${TABS.map(([id, label]) => `<button type="button" role="tab" id="tab-${id}" aria-controls="panel-${id}" aria-selected="${S.tab === id}" tabindex="${S.tab === id ? 0 : -1}"><span>${label}${/^\s*<p class="(?:empty|note)">(?!Loading)[^<]*<\/p>\s*$/.test(panels[id]) ? '<span class="sr">, nothing to show</span>' : ''}</span></button>`).join('')}${TAB_EDGE(1)}
+      ${TABS.map(([id, label]) => `<button type="button" role="tab" id="tab-${id}" aria-controls="panel-${id}" aria-selected="${S.tab === id}" tabindex="${S.tab === id ? 0 : -1}"><span>${label}${tabNote(panels[id])}</span></button>`).join('')}${TAB_EDGE(1)}
     </div>
     ${TABS.map(([id]) => `<div role="tabpanel" id="panel-${id}" aria-labelledby="tab-${id}" tabindex="0"${S.tab === id ? '' : ' hidden'}>${panels[id]}</div>`).join('')}`;
 }
@@ -2501,7 +2569,7 @@ function readPoint(o) {
   const height = named.then(() => elevationAt(o.at[0], o.at[1]))
     // Under a clicked quake, volcano or airport the row names the ground, so it is not read as the feature's own height or depth.
     .then(m => [[o.feature ? (m < 0 ? 'Sea floor below' : 'Ground below') : m < 0 ? 'Depth' : 'Height', m < 0 ? `${(-m).toLocaleString('en')} m below sea level` : `${m.toLocaleString('en')} m above sea level`]])
-    .catch(() => []);
+    .catch(() => [[o.feature ? 'Ground below' : 'Height', 'Did not load. Try again in a moment.']]);
   const here = named.then(() => (mt.query ? mt.query(o.at, overlayApi(center())) : []))
     .catch(e => { console.warn(e); return [['Map data', 'Did not load. Try again in a moment.']]; });
   // A map type may add slower parts under the facts (Airports: the view from above, photos, a summary).
@@ -2605,7 +2673,7 @@ function compareHTML(o) {
     ${stale ? '<p class="note">Rows with both figures but no bars compare years more than two apart, or include a negative value.</p>' : ''}
     ${ratio ? `<p>${sized(ratio)}</p>
       <div class="chips"><button type="button" data-over="${B.i}">Lay ${esc(A.d.name)} over ${esc(B.d.name)}</button></div>` : ''}
-    ${atlas.failed ? NOT_LOADED : `<h3>Population${sinceYear(a.pop, b.pop)}</h3>
+    ${atlas.failed ? notLoaded(['other figures', 'trends'], 'the comparison') : `<h3>Population${sinceYear(a.pop, b.pop)}</h3>
     ${trendChart([{ name: A.d.name, cls: 's1', values: a.pop }, { name: B.d.name, cls: 's2', values: b.pop }], big, `Population of ${A.d.name} and ${B.d.name}${sinceYear(a.pop, b.pop)}`)}
     <h3>GDP${sinceYear(a.gdp, b.gdp)}, current US$</h3>
     ${trendChart([{ name: A.d.name, cls: 's1', values: a.gdp?.map(gdp) }, { name: B.d.name, cls: 's2', values: b.gdp?.map(gdp) }], v => '$' + big(v), `GDP of ${A.d.name} and ${B.d.name}${sinceYear(a.gdp, b.gdp)}`)}`}`;
@@ -2643,14 +2711,16 @@ function listHTML(o) {
       .map(({ f, role, iso }) => ({ f, v: role === 'member' && !also.has(iso) ? 1 : 0, label: also.has(iso) ? 'Through a member' : role === 'member' ? 'Member' : b.partnerRole }));
   }
   const isData = !!info.indicators[m];
-  const sort = o.sort === 'asc' && !isData ? 'value' : o.sort || 'value';
+  const sort = listSort(o);
   const byName = sort === 'name', ranked = isData && !byName, dir = sort === 'asc' ? -1 : 1;
   rows.sort(byName ? (a, b) => a.f.d.name.localeCompare(b.f.d.name) : (a, b) => dir * (b.v - a.v) || a.f.d.name.localeCompare(b.f.d.name));
   const who = S.scope === 'un' ? 'UN members' : 'countries and territories';
   const counted = isData || m === 'income' ? `${rows.length} of ${all.length} ${who} have ${isData ? 'data' : 'a World Bank income group'}` : `${rows.length} ${who}`;
   // The year most rows share goes in the column header; a row prints its year only when it differs.
   const year = d3.mode(rows.map(r => r.sub));
-  const sorts = isData ? [['value', 'Highest first'], ['asc', 'Lowest first'], ['name', 'By name']] : [['value', 'By group'], ['name', 'By name']];
+  // Phones drop " first" (style.css), so the sort and the Countries switch share one row and more of the list shows.
+  const first = '<span class="long"> first</span>';
+  const sorts = isData ? [['value', 'Highest' + first], ['asc', 'Lowest' + first], ['name', 'By name']] : [['value', 'By group'], ['name', 'By name']];
   // Each row carries its colour on the map, so the list doubles as a key to it.
   const fill = colourMode() === 'none' ? null : fillFor();
   const sw = f => (fill ? `<i class="sw" style="background:${fill(f)}" aria-hidden="true"></i>` : '');
@@ -2687,7 +2757,8 @@ const lateRender = () => { if (S.flying) S.late = true; else renderInfo(); };
 let lastShown = null;
 function renderInfo() {
   const box = $('#info');
-  box.classList.toggle('country', S.sel?.kind === 'country' || S.sel?.kind === 'compare');
+  // The phone sheet's set height: not for the short picker of a comparison's second country, which leaves the globe the room.
+  box.classList.toggle('country', S.sel?.kind === 'country' || (S.sel?.kind === 'compare' && !!S.sel.obj.b));
   setPlaceholder();
   if (!S.sel) {
     // The phone sheet slides away: a copy of it does, as the panel itself goes at once and the globe takes the room.
@@ -2708,7 +2779,7 @@ function renderInfo() {
   }
   // Re-rendering replaces the panel's buttons; keep keyboard focus on the same control.
   const a = document.activeElement;
-  const data = ['mode', 'sort', 'scope', 'anti', 'ghost', 'over', 'key', 'back', 'rank', 'f'].find(k => a.dataset?.[k]);
+  const data = ['mode', 'sort', 'scope', 'anti', 'ghost', 'over', 'key', 'back', 'rank', 'f', 'swap'].find(k => a.dataset?.[k]);
   const was = box.contains(a) && a !== $('#close')
     ? (data ? `[data-${data}="${a.dataset[data]}"]` : a.id ? '#' + a.id : '#infoTitle') : null;
   const k = S.sel.kind;
@@ -2720,6 +2791,7 @@ function renderInfo() {
     open: [...box.querySelectorAll('#infoBody details')].map(d => d.open)
   } : null;
   if (!keep) box.style.minHeight = ''; // a new item starts at its own height (setTab)
+  if (S.sel.obj !== lastShown) retryFailed(); // a newly opened panel (not a redraw) asks again for files that failed
   CHARTS.clear();
   $('#infoBody').innerHTML = k === 'country' ? countryHTML(S.sel.obj) : k === 'list' ? listHTML(S.sel.obj)
     : k === 'compare' ? compareHTML(S.sel.obj) : k === 'point' ? pointHTML(S.sel.obj) : hotHTML(S.sel.obj);
@@ -2751,7 +2823,8 @@ function renderInfo() {
 function setTab(id, focus) {
   const changed = id !== S.tab;
   S.tab = id;
-  if (id === 'security') loadSecPhotos(); // redraws the panel when the photos arrive
+  if (changed) history.replaceState(history.state, '', urlFor(hashFor(S.sel?.kind, S.sel?.obj))); // a reload or a link opens this tab; Back does not step through tabs
+  if (id === 'security' && !secPhotos) loadSecPhotos(); // redraws the panel when the photos arrive
   // Beside the globe the panel keeps the tallest height it has had for this country, so it does not jump between tabs.
   // (The phone sheet has a set height.)
   const box = $('#info');
@@ -2813,6 +2886,11 @@ function choose(p, opts = {}) {
   if (p?.kind === 'here' || p?.kind === 'feature') {
     const o = p.kind === 'here' ? pointAt(p.obj.at, p.obj.country) : pointAt(p.obj.at, countryAt(p.obj.at), p.obj);
     return select('point', o, opts);
+  }
+  // Picking the second country: the first one fills much of a phone's globe, so a tap on it must not end the comparison.
+  if (S.sel?.kind === 'compare' && !S.sel.obj.b && p?.kind === 'country' && p.obj === S.sel.obj.a) {
+    $('#status').textContent = `${p.obj.d.name} is already chosen. ${coarse ? 'Tap' : 'Choose'} a second country.`;
+    return;
   }
   const b = compareTarget(p?.kind, p?.obj);
   if (b) { if (b !== S.sel.obj.b) select('compare', { a: S.sel.obj.a, b }, opts); }
@@ -2919,10 +2997,11 @@ function renderLegend() {
   if (!foldKey() && (key || hk) && stacked() && el.offsetHeight > 0.4 * S.h) { S.tallKey = true; renderLegend(); }
 }
 
-// A key that scrolls fades at the bottom until it is scrolled to the end, so the Hot spots block below is not missed.
+// A key, or an open control section, that scrolls fades at the bottom until it is scrolled to the end, so what lies
+// below the edge (the Hot spots block, Countries on a short phone) is not missed. A section waits until more than
+// the fade's own 32px is hidden, so the fade never greys a last row that is all on screen above the bottom margin.
 function keyMore() {
-  const el = $('#legendCard');
-  el.classList.toggle('more-b', el.scrollHeight - el.scrollTop - el.clientHeight > 1);
+  for (const el of document.querySelectorAll('#legendCard, #controls details[open]')) el.classList.toggle('more-b', el.scrollHeight - el.scrollTop - el.clientHeight > (el.id === 'legendCard' ? 1 : 32));
 }
 
 // The colouring's scale in one line, for the folded key's bar on phones. Hidden from screen readers: the full key is
@@ -3002,12 +3081,16 @@ function renderSources() {
     $('#hotSources').innerHTML = byName.filter(it => it.sources?.length).map(it => `<li><span class="src-name">${esc(it.name)}</span><ul class="plain">${
       it.sources.map(s => `<li>${srcLink(s.title, s.url)}, ${esc(s.publisher)}</li>`).join('')}</ul></li>`).join('');
   }
-  if (!$('#securitySources').childElementCount) {
+  // Dates come from the files themselves, so a file that is loading or did not load leaves its date out. Each
+  // opening of Sources asks again for one that failed.
+  loadAtlas().then(() => { $('#atlasBuilt').textContent = atlas.built ? `; trends and mixes built ${longDate(atlas.built)}` : ''; });
+  loadProfiles().then(() => { $('#profBuilt').textContent = profiles.built ? ` Leaders and systems as of ${longDate(profiles.built)}.` : ''; });
+  if (!$('#securitySources').childElementCount || security?.failed) {
     loadSecurity().then(() => {
       $('#secAsOf').textContent = security.asOf || '';
-      $('#securitySources').innerHTML = security.sources.length
-        ? security.sources.map(s => `<li>${srcLink(s.title, s.url)}, ${esc(s.publisher)}${s.date ? `, ${esc(s.date)}` : ''}</li>`).join('')
-        : '<li>This list did not load. Reload the page to try again.</li>';
+      $('#secAsOf').parentElement.hidden = !security.asOf;
+      $('#securitySources').innerHTML = security.failed ? '<li>This list did not load. Close and open Sources to try again.</li>'
+        : security.sources.map(s => `<li>${srcLink(s.title, s.url)}, ${esc(s.publisher)}${s.date ? `, ${esc(s.date)}` : ''}</li>`).join('');
     });
   }
   if (!peopleData?.history) { // asked again on the next opening after a failed load
@@ -3058,6 +3141,7 @@ function setMapType(id, { url = true } = {}) {
     });
     return;
   }
+  tiles?.retry(); // tiles given up on are asked for again when their map is chosen once more
   // An earthquake, volcano or airport panel belongs to the map that drew it; a clicked point re-reads the new map.
   if (S.sel?.kind === 'point' && S.sel.obj.feature) select(null, null, { push: false });
   const mt = mapType(id);
@@ -3128,7 +3212,14 @@ function buildControls() {
   for (const id of ['mode', 'group']) $('#' + id).addEventListener('change', e => { hideHint(); mapChosen(); setMode(e.target.value, { turn: true }); });
   $('#mapType').innerHTML = GROUP_ORDER.map(g => `<optgroup label="${esc(g)}">${MAP_TYPES.filter(t => t.group === g)
     .map(t => opt(t.id, label(t))).join('')}</optgroup>`).join('');
-  $('#mapType').addEventListener('change', e => { hideHint(); mapChosen(); setMapType(e.target.value); });
+  // Arrow keys on the closed select step through every type on the way: only the one they stop on is loaded.
+  let typeTimer = 0;
+  $('#mapType').addEventListener('change', e => {
+    hideHint(); mapChosen();
+    clearTimeout(typeTimer);
+    const id = e.target.value;
+    if (keyed) typeTimer = setTimeout(() => setMapType(id), 300); else setMapType(id);
+  });
 
   const all = [...byIso.values()];
   $('#scopeAll').textContent = `All (${all.length})`;
@@ -3136,7 +3227,7 @@ function buildControls() {
   $('#scopeSet').addEventListener('change', e => { hideHint(); setScope(e.target.value); });
   for (const k of document.querySelectorAll('#qKey, .qk')) k.textContent = MAC ? '⌘K' : 'Ctrl K';
 
-  $('#built').textContent = info.built;
+  $('#built').textContent = longDate(info.built);
   $('#asOf').textContent = hot.asOf;
   // S.w is not set yet at this point, so read the window directly. Short windows (phone landscape)
   // also start with the sections closed, so the one the user opens gets the room.
@@ -3173,8 +3264,13 @@ function fromUrl({ push = false, keepMode = false } = {}) {
     if (scope !== S.scope) setScope(scope);
     const map = MAP_TYPES.some(t => t.id === params.get('map')) ? params.get('map') : DEFAULT_MAP;
     if (map !== S.map || !S.mapSet) setMapType(map, { url: false });
+    if (TABS.some(t => t[0] === params.get('tab'))) S.tab = params.get('tab');
   }
-  if (!keepMode && mode !== S.mode) setMode(mode, { turn: !target });
+  // A link's own list order and view of the bare globe. Back and Forward keep the ones last chosen, as they keep the colouring.
+  const sort = !keepMode && ['asc', 'name'].includes(params.get('sort')) ? params.get('sort') : null;
+  if (sort) S.listSort = sort;
+  const v = !keepMode && !target && h !== 'list' && /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+(?:\.\d+)?)$/.exec(params.get('view') || '');
+  if (!keepMode && mode !== S.mode) setMode(mode, { turn: !target && !v });
   // #list reopens the ranked list (Back from a country opened in it lands here), if a colouring is on.
   // A list opened from a country's rank keeps that link back in its history entry.
   const st = history.state;
@@ -3183,9 +3279,11 @@ function fromUrl({ push = false, keepMode = false } = {}) {
   if (h === 'list' && S.mode !== 'none') {
     const from = st?.from ? byIso.get(st.from) || byKey.get(st.from) : null;
     // The row to centre: the country last opened from this list, else the country the rank link came from.
-    select('list', { id: 'list', sort: from ? 'value' : S.listSort, from, rank: st?.rank, focus: st?.row || from?.d.iso3 }, { push });
+    select('list', { id: 'list', sort: sort || (from ? 'value' : S.listSort), from, rank: st?.rank, focus: st?.row || from?.d.iso3 }, { push });
   } else if (target) select(target[0], target[1], { fly: true, push });
   else if (S.sel) select(null, null, { push });
+  // The hint goes too: zoomed in, the globe runs under it.
+  if (v && !S.sel && Math.abs(+v[1]) <= 180 && +v[3] > 0) { proj.rotate([-v[1], -clampLat(+v[2]), 0]); d3.select(canvas).call(zoom.scaleTo, +v[3]); hideHint(); }
   // Drop anything in the address that matched nothing (?colour=bogus, #nonsense, #list with no colouring),
   // and say so, since the link's reader expected something to open.
   const tuv = /^tuv$/i.test(h) || (cmp && [cmp[1], cmp[2]].some(c => /^tuv$/i.test(c || '')));
@@ -3409,7 +3507,7 @@ function bind() {
       setMode('none');
       (m.checkVisibility() ? m : canvas).focus({ preventScroll: true });
     } else if (b.id === 'listMode') select('list', { id: 'list', sort: S.listSort }, { focus: true });
-    else if (b.dataset.sort) { S.sel.obj.sort = S.listSort = b.dataset.sort; renderInfo(); }
+    else if (b.dataset.sort) { S.sel.obj.sort = S.listSort = b.dataset.sort; history.replaceState(history.state, '', urlFor('list')); renderInfo(); }
     else if (b.dataset.f) select('country', features[+b.dataset.f], { fly: true, focus: true });
     else if (b.dataset.hot) select('hot', hotById.get(b.dataset.hot), { fly: true, focus: true });
     else if (b.dataset.mode) { hideHint(); setMode(S.mode === b.dataset.mode ? 'none' : b.dataset.mode); }
@@ -3438,9 +3536,29 @@ function bind() {
     t.scrollBy({ left: dy, behavior: 'instant' });
   }, { passive: false });
 
-  $('#infoBody').addEventListener('change', e => {
-    if (e.target.id === 'cmpB') select('compare', { a: S.sel.obj.a, b: byIso.get(e.target.value) || null });
+  // The With select. Arrow keys and typed letters on the closed select step through countries one change at a time:
+  // the comparison follows when the keys pause (a typed name gets the select's own second between letters), at once
+  // on Enter, and when focus leaves. A pick from the open list or with a pointer is taken at once.
+  let cmpTimer = 0, cmpWant = null, cmpWait = 0; // cmpWait: how long the last key waits for another, 0 for a pick
+  const cmpCommit = () => {
+    clearTimeout(cmpTimer); cmpTimer = 0;
+    if (S.sel?.kind === 'compare' && S.sel.obj.a === cmpWant?.a) select('compare', cmpWant);
+  };
+  const cmpLater = () => { clearTimeout(cmpTimer); cmpTimer = setTimeout(cmpCommit, cmpWait); };
+  $('#infoBody').addEventListener('keydown', e => {
+    if (e.target.id !== 'cmpB') return;
+    // Enter and the keys that open the list (Alt+Down, F4, Space outside a typed name) are picks.
+    const pick = e.key === 'Enter' || e.altKey || e.key === 'F4' || (e.key === ' ' && !cmpTimer);
+    cmpWait = pick ? 0 : e.key.length === 1 ? 1000 : 500;
+    if (cmpTimer) { if (cmpWait) cmpLater(); else cmpCommit(); } // more of a typed name, whether or not it moved the select
   });
+  $('#infoBody').addEventListener('change', e => {
+    if (e.target.id !== 'cmpB') return;
+    cmpWant = { a: S.sel.obj.a, b: byIso.get(e.target.value) || null };
+    if (keyed && cmpWait) cmpLater(); else cmpCommit();
+  });
+  // After the focus has moved, so the panel's redraw keeps it where it went.
+  $('#infoBody').addEventListener('focusout', e => { if (e.target.id === 'cmpB' && cmpTimer) setTimeout(() => { if (cmpTimer) cmpCommit(); }); });
 
   // Ranked list: hovering or focusing a row marks its country on the globe; keyboard focus also turns the
   // globe towards it when it is on the far side.
@@ -3537,6 +3655,7 @@ function bind() {
   sizes.observe($('#info'));
   sizes.observe($('#legendCard'));
   $('#legendCard').addEventListener('scroll', keyMore, { passive: true });
+  $('#controls').addEventListener('scroll', keyMore, { passive: true, capture: true }); // scroll does not bubble: capture hears the open section's
   sizes.observe($('#mapTools'));
 
   addEventListener('resize', resize);
@@ -3560,6 +3679,8 @@ function bind() {
     else if (inPanel && S.sel) $('#infoTitle')?.focus({ preventScroll: true });
   });
   darkQuery.addEventListener('change', readTheme);
+  // The connection is back: everything that failed is asked for again, without waiting for the next country or move.
+  addEventListener('online', () => { retryFailed(); retryMap(); draw(); if ($('#sourcesPanel').open) renderSources(); });
 }
 
 function failLoad(message) {

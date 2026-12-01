@@ -73,12 +73,15 @@ async function sample(lon, lat, z) {
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
+        clearTimeout(quit);
         const c = document.createElement('canvas'); c.width = c.height = 256;
         const g = c.getContext('2d', { willReadFrequently: true });
         g.drawImage(img, 0, 0);
         ok(g.getImageData(0, 0, 256, 256).data);
       };
-      img.onerror = () => { pointTiles.delete(key); fail(new Error('elevation tile')); };
+      img.onerror = () => { clearTimeout(quit); pointTiles.delete(key); fail(new Error('elevation tile')); };
+      // A tile that never answers is given up after 20 s, so the reading fails and the next click asks again.
+      const quit = setTimeout(img.onerror, 20000);
       img.src = TERRARIUM.replace('{z}', z).replace('{x}', t.x).replace('{y}', t.y);
     }));
     if (pointTiles.size > 40) pointTiles.delete(pointTiles.keys().next().value);

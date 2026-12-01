@@ -89,6 +89,7 @@ input, select { caret-color: var(--member); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 p, li { text-wrap: pretty; }
 h1, h2, h3 { text-wrap: balance; }
+strong { font-weight: 600; } /* one bold weight: a key's heading matches the panel headings and the section tabs */
 
 #globe { position: fixed; inset: 0; display: block; touch-action: none; cursor: grab; }
 /* Map tiles, drawn under the globe's own canvas. */
@@ -247,8 +248,8 @@ summary + .src-h { margin-top: 4px; }
 /* The key figures as one line under the subtitle. */
 .keyline { margin: -6px 0 12px !important; }
 
-/* Eight sections in one row over a single rule; the panel wraps them to two rows below (#info .tabs) except on the
-   narrowest phones and short landscape screens. The row scrolls sideways when they do not fit (a swipe, the wheel or
+/* Eight sections in one row over a single rule; the panel wraps them to two rows below (#info .tabs) except on
+   phones under 761px tall and short landscape screens. The row scrolls sideways when they do not fit (a swipe, the wheel or
    the arrow keys); a fade at an edge says more tabs lie that way (.more-l and .more-r, set by app.js). The strip clips,
    so the focus ring sits inside the tab, which has side padding to keep it off the letters. */
 .tabs { display: flex; gap: 10px; overflow-x: auto; scrollbar-width: none; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -319,7 +320,8 @@ button:active { background: var(--press); transition: none; }
 .tabs [role="tab"]:not([aria-selected="true"]):active span, .ctl-tabs button:not([aria-expanded="true"]):active,
 .sortbar button:not([aria-pressed="true"]):active { border-bottom-color: var(--line); transition: none; }
 .chips button { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; }
-.chips button.group .sw { width: 12px; height: 10px; border-radius: 2px; background: var(--member); }
+/* Shown while the chip is pressed, in the country's colour on the map (app.js); the hairline keeps the amber readable. */
+.chips button.group .sw { width: 12px; height: 10px; border-radius: 2px; background: var(--member); outline: 1px solid color-mix(in srgb, var(--text) 45%, transparent); outline-offset: -1px; }
 .chips button.group[aria-pressed="true"] { border-bottom-color: var(--accent); }
 button.icon { width: 32px; height: 32px; padding: 0; display: inline-grid; place-items: center; }
 .ic { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
@@ -389,7 +391,16 @@ body.hint-col #hint { left: 16px; top: var(--hint-top); bottom: auto; transform:
   .lyr:not(:has(.fold)) { padding-right: 48px; }
   /* While a control section is open, the sheet shrinks to its title bar. */
   body.ctl-open #info, body.ctl-open #info.country { height: auto; max-height: 64px; overflow: hidden; }
-  body.has-info #legendCard { display: none; }
+  /* So it does while the key docked on it (key-dock, below) is open. Not a sheet being made tall: the handle's slide
+     is measured with the class already on. Rules of their own: a browser without :has() drops the whole rule. */
+  body.key-dock:has(#legendCard details[open]) #info:not(.tall) { height: auto; max-height: 64px; overflow: hidden; }
+  body.key-dock:has(#legendCard details[open]) #info:not(.tall) .kind { display: none; }
+  /* The sheet takes the key's place, but for two cases where the key sits on the sheet's top edge (--info-h, its
+     height) without the open country being closed: while a control section is open, and, folded to its bar, over the
+     half-height sheet while a map type or colouring is chosen (key-dock, app.js). Opened, it has the sheet's title
+     bar under it either way, and reaches no higher than it would without the sheet. */
+  body.has-info:not(.ctl-open, .key-dock) #legendCard { display: none; }
+  body.has-info #legendCard { bottom: calc(var(--info-h, 64px) + 8px); max-height: calc(34vh - 64px); max-height: calc(34dvh - 64px); }
   select { height: 44px; }
   #legendCard { left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 34vh; max-height: 34dvh; overflow: auto; }
   #legendCard .swatches { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; }
@@ -524,7 +535,9 @@ kbd.qk { font: inherit; padding: 0 4px; border: 1px solid var(--line); border-ra
 .cmp caption { caption-side: top; text-align: left; padding-bottom: 4px; }
 .cmp thead th, .cmp thead th.num { white-space: normal; overflow-wrap: anywhere; vertical-align: bottom; }
 .cmp td.num { white-space: normal; }
-.cmp thead .sw { margin-right: 5px; }
+/* The colour key sits over the name in both columns. Beside it, a name that just fills the column would push its key
+   up onto a line of its own while the other column's stayed inline. */
+.cmp thead .sw { display: block; margin: 0 0 3px auto; }
 /* Each value sits over its own bar, scaled to the larger of the pair. */
 .vb { display: flex; justify-content: flex-end; margin-top: 3px; }
 .vb i { display: block; height: 4px; border-radius: 2px 0 0 2px; }
@@ -544,6 +557,9 @@ kbd.qk { font: inherit; padding: 0 4px; border: 1px solid var(--line); border-ra
 @media (max-width: 720px), (pointer: coarse) {
   #qKey { display: none; }
   #q { padding-right: 12px; }
+  /* The 44px sort and scope buttons set their label on the underline and at the left edge, as the tabs do. The top
+     padding does it, not a flex box, which would drop the space before a label's second word (.long). */
+  .sortbar button { padding: 17px 0 6px; text-align: left; }
 }
 @media (max-width: 720px) {
   /* The list and the notice span the whole bar, not just the search box, so long names fit. */
@@ -564,6 +580,9 @@ kbd.qk { font: inherit; padding: 0 4px; border: 1px solid var(--line); border-ra
 @media (max-width: 720px) {
   .tabs [role="tab"] { display: flex; align-items: flex-end; }
   .sortbar button, .rank button.link { min-height: 44px; }
+  /* The list's sort and its Countries switch share one row from 360px ("Highest", "Lowest"), so more rows show. */
+  .sortbar .long { display: none; }
+  .bars2 { column-gap: 12px; }
 
   /* The sheet: a handle switches between half and nearly full height; the tab row stays pinned while
      a section scrolls (clear of the sticky close button). */
@@ -580,11 +599,18 @@ kbd.qk { font: inherit; padding: 0 4px; border: 1px solid var(--line); border-ra
   #info.country.tall { height: calc(100vh - 112px - var(--attrib-h, 0px)); height: calc(100dvh - 112px - var(--attrib-h, 0px)); }
   #info .tabs { top: 6px; }
   #info .backrow { top: 6px; margin-top: 0 !important; padding-top: 4px; }
-  /* Phones in landscape and 200% zoom: start compact, with the tabs right under the title. */
+  /* Phones in landscape and 200% zoom: start compact. The region line gives its row to Compare and True size, which
+     must stay in reach, and comes back when the sheet is made taller. */
   @media (max-height: 500px) {
-    #info:not(.tall) .acts { display: none; }
-    /* True size on: its card has no room here, so the row with Hide true size stays. */
-    #info:not(.tall):has([data-ghost][aria-pressed="true"]) .acts { display: flex; }
+    #info:not(.tall) .sub:has(~ .acts) { display: none; }
+    #info:not(.tall) .sub:has(~ .acts) + .keyline { margin-top: 0 !important; }
+    #info:not(.tall) .acts { margin-bottom: 8px; }
+    #info:not(.tall) .sub:has(+ .acts) + .acts { margin-top: 6px; } /* no key figures (Antarctica): the buttons stay clear of the title */
+  }
+  /* Under 360px (small phones in landscape) the key figures go as well, or the buttons push the tab row off the screen. */
+  @media (max-height: 359px) {
+    #info:not(.tall) .keyline:has(~ .acts) { display: none; }
+    #info:not(.tall) .keyline:has(~ .acts) ~ .acts { margin-top: 6px; }
   }
   /* Zoom stays one-pointer reachable (pinch is not required) but as a slim column at the edge. */
   .zoom { flex-direction: column; gap: 8px; }
@@ -646,9 +672,10 @@ body.no-ghostcard #ghostCard { display: none; }
 @media (max-width: 720px) { #info .tabs { top: 6px; z-index: 2; } #info .backrow { z-index: 2; } }
 /* The eight tabs wrap to two rows instead of scrolling, four beside Close and four under it, each row on its own
    rule (the ::before is the break and the first rule). The order keeps the reading order. Four tabs fit beside a 44px
-   Close only without side padding: the rows do not clip, so the focus ring sits outside the tab instead. Only the
-   narrowest phones and short landscape screens keep the scrolling row. */
-@media (min-width: 360px) and (min-height: 501px) {
+   Close only without side padding: the rows do not clip, so the focus ring sits outside the tab instead. The
+   narrowest phones and short landscape screens keep the scrolling row, and so do phones under 761px tall (an iPhone
+   in Safari), where a second row would leave the half-height sheet 43px for the section itself. */
+@media (min-width: 721px) and (min-height: 501px), (min-width: 360px) and (min-height: 761px) {
   #info .tabs { flex-wrap: wrap; gap: 0 8px; overflow: visible; margin-right: 0; box-shadow: 18px 0 var(--panel); } /* the shadow covers the right padding, where a chart's last year label sticks out */
   #info .tabs [role="tab"] { padding-left: 0; padding-right: 0; }
   #info .tabs [role="tab"]:focus-visible { outline-offset: 2px; }
@@ -679,7 +706,6 @@ body.loading #controls, body.loading .zoom, body.loading .hot-toggle { visibilit
 /* Very narrow phones: the Compare table needs every pixel. */
 @media (max-width: 359px) {
   table.cmp { font-size: 0.89286rem; }
-  .cmp thead .sw { display: block; margin: 0 0 3px auto; }
 }
 /* Desktop and tablets: the legend under the controls sets its swatches in two columns, so a long key (Geologic)
    does not push the globe into a corner on a portrait tablet. */
@@ -742,6 +768,8 @@ body.keys .kb { display: inline; }
   content: ""; position: sticky; bottom: -12px; display: block; height: 32px; margin: -32px -14px -12px;
   background: linear-gradient(to top, var(--panel), transparent); pointer-events: none;
 }
+/* Not on a key folded again after it scrolled: the fade's margins would cut 12px off the bar and keep more-b set. */
+#legendCard:has(> details.maplegend:only-child:not([open])).more-b::after { display: none; }
 .hotkey .swatches li { gap: 9px; }
 .tzgrid { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; gap: 2px 8px; margin-top: 4px; }
 .swatches.relief { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; }
@@ -859,6 +887,14 @@ table.blood { margin-top: 2px; }
   #controls { flex-direction: column; flex-wrap: nowrap; scroll-padding-top: 52px; }
   #controls details { flex: 1 1 auto; border-left: 0; position: static; }
   #controls details[open] { border-top: 0; overflow: auto; }
+  /* A section that scrolls fades at its bottom edge, as the key does (app.js sets more-b until the end is reached):
+     phone scrollbars only show during a scroll, so Countries under the edge of a short screen would be missed.
+     The scroll padding keeps a control that takes keyboard focus clear of the fade. */
+  #controls details[open].more-b { scroll-padding-bottom: 32px; }
+  #controls details[open].more-b::after {
+    content: ""; position: sticky; bottom: 0; display: block; height: 32px; margin: -32px -14px 0;
+    background: linear-gradient(to top, var(--panel) 30%, transparent); pointer-events: none; /* solid at the edge, so a control cut there loses its lower border */
+  }
   .ctl-tabs button { min-height: 44px; }
 }
 /* Photos: three to a row, without captions; the photo's name shows on hover and in the lightbox. */

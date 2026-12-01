@@ -61,6 +61,7 @@
 // (lite: a finger is moving the globe on a touch screen, so the frame should be as light as the map allows)
 
 import { terrainSource, reliefLegend } from './relief.js';
+import { retryFlags } from './flags.js';
 import reference from './types/reference.js';
 
 // The entry map (Reference) comes with the page. The other modules in types/ are fetched the first time they are
@@ -108,7 +109,8 @@ function caps(id, north, south) {
     g.fillStyle = south; g.fillRect(0, 174, 1, 6);
     return c;
   };
-  return { id: `caps-${id}`, scheme: 'geo', maxZoom: 0, url: () => '', load: () => Promise.resolve(c || paint()) };
+  // backdrop: drawn only once the map it sits under has a tile (engine.js).
+  return { id: `caps-${id}`, scheme: 'geo', maxZoom: 0, backdrop: true, url: () => '', load: () => Promise.resolve(c || paint()) };
 }
 const OSM_CAPS = caps('osm', '#aad3df', '#f2efe9');
 const BM_CAPS = caps('bluemarble', '#0e244d', '#e9eaeb');
@@ -164,7 +166,8 @@ const roads = {
 const flags = {
   id: 'flags', name: 'Flags', group: 'Countries and borders',
   credit: '<a href="https://github.com/lipis/flag-icons">flag-icons</a> (MIT)',
-  layers: () => [], vector: 'full', click: 'country', legend: () => '', flags: true, ownsColour: true
+  layers: () => [], vector: 'full', click: 'country', legend: () => '', flags: true, ownsColour: true,
+  setup: retryFlags // choosing the map again asks once more for flags that did not load
 };
 
 export const MAP_TYPES = [
