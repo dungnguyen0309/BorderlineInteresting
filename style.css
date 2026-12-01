@@ -635,6 +635,7 @@ kbd.qk { font: inherit; padding: 0 4px; border: 1px solid var(--line); border-ra
 @media (pointer: coarse) {
   button.icon, .zoom button, .tabs [role="tab"], button.more, .acts button { min-width: 44px; min-height: 44px; }
   .chips button, .sortbar button, .rank button.link, #placeList label, .plist button, summary, select, #listMode, #clearMode, .seg label { min-height: 44px; }
+  ul.sites a { display: inline-flex; align-items: center; min-height: 44px; }
   .fold { width: 44px; height: 44px; }
   .lyr:not(:has(.fold)) { padding-right: 48px; }
   button.more { display: inline-flex; align-items: center; }

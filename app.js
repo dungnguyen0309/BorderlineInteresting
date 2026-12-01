@@ -2381,7 +2381,18 @@ let relations = null, extra = null, background = null;
 const loadRelations = panelFile(() => getJSON('data/relations.json'), r => { relations = r; }, { countries: {}, orgNames: {} });
 const loadExtra = panelFile(() => getJSON('data/extra.json'), e => { extra = e; }, { countries: {} });
 const loadBackground = panelFile(() => getJSON('data/background.json'), b => { background = b; }, { countries: {} });
+// Treaties (Relations), trade partners (Economy), World Heritage (Geography) and elections (Institutions):
+// data/treaties.json, trade.json, heritage.json and elections.json from the build_*.py scripts of the same names.
+let treaties = null, tradeData = null, heritage = null, elections = null;
+const loadTreaties = panelFile(() => getJSON('data/treaties.json'), t => { treaties = t; }, { countries: {}, treaties: [] });
+const loadTrade = panelFile(() => getJSON('data/trade.json'), t => { tradeData = t; }, { countries: {} });
+const loadHeritage = panelFile(() => getJSON('data/heritage.json'), h => { heritage = h; }, { countries: {} });
+const loadElections = panelFile(() => getJSON('data/elections.json'), e => { elections = e; }, { countries: {}, labels: {} });
 function tabFiles(id) {
+  if (id === 'relations' && !treaties) loadTreaties();
+  if (id === 'economy' && !tradeData) loadTrade();
+  if (id === 'geography' && !heritage) loadHeritage();
+  if (id === 'institutions' && !elections) loadElections();
   if (id === 'relations' && !relations) loadRelations();
   if (['people', 'institutions', 'geography'].includes(id) && !extra) loadExtra();
   if (id === 'overview' && !background) loadBackground();
@@ -2480,6 +2491,63 @@ function backgroundHTML(d) {
     ${p.length > 1 ? `<details class="figs"><summary>Read the rest</summary>${p.slice(1).join('')}</details>` : ''}${dl(rows)}</details>`;
 }
 
+// The five largest export markets and import sources, with the totals: folded at the end of Economy.
+function tradeHTML(d) {
+  const t = tradeData?.countries[d.iso3];
+  if (!t) return '';
+  const money = v => '$' + big(v);
+  const total = x => `${money(x.total)} <span class="yr">${x.year}</span>`;
+  const table = (title, x) => `<h4>${title}, ${x.year}</h4><table class="rank"><thead><tr><th scope="col">Country</th>
+    <th scope="col" class="num">Value</th><th scope="col" class="num">Share</th></tr></thead><tbody>${x.top.map(([iso, v, share, est]) => {
+      const f = byIso.get(iso);
+      return `<tr><td>${f ? `<button type="button" class="link" data-f="${f.i}">${esc(f.d.name)}</button>` : esc(iso)}</td>
+        <td class="num">${money(v)}${est ? ' <span class="yr">estimated</span>' : ''}</td><td class="num">${d3.format('.1f')(share)}%</td></tr>`;
+    }).join('')}</tbody></table>`;
+  // A flow can be missing (build_trade.py's DROP), so each side is optional.
+  return `<details class="sect"><summary>Trade partners</summary>${dl([['Goods exports', t.exp && total(t.exp)], ['Goods imports', t.imp && total(t.imp)]])}
+    ${t.exp ? table('Main export markets', t.exp) : ''}${t.imp ? table('Main import sources', t.imp) : ''}</details>`;
+}
+
+// UNESCO World Heritage properties: folded in Geography. A site with a point is a link to it (#@lat,lon, as fromUrl reads).
+function heritageHTML(d) {
+  const list = heritage?.countries[d.iso3];
+  if (!list?.length) return '';
+  const site = n => (n === 1 ? 'site' : 'sites');
+  const cats = ['cultural', 'natural', 'mixed'].map(c => [list.filter(s => s.cat === c).length, c]).filter(c => c[0]);
+  const count = cats.length === 1 ? `${list.length} ${cats[0][1]} ${site(list.length)}`
+    : `${list.length} ${site(list.length)}: ${cats.map(c => c.join(' ')).join(', ')}`;
+  const items = list.map(s => {
+    const name = esc(cap(s.name));
+    return `<li>${s.at ? `<a href="#@${s.at[1]},${s.at[0]}">${name}</a>` : name}${s.year ? ` <span class="yr">${s.year}</span>` : ''}${s.danger ? ', in danger' : ''}</li>`;
+  });
+  return `<details class="sect"><summary>World Heritage</summary><p>${count}</p>${capped(items, 6, 'ul', 'plain lines sites', 'heritage')}</details>`;
+}
+
+// The last and next national elections of each type: folded in Institutions. A next date can be a month or a year.
+const roughDate = s => (s.length === 4 ? s : s.length === 7
+  ? new Date(s + '-01T00:00Z').toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }) : longDate(s));
+function electionsHTML(d) {
+  const e = elections?.countries[d.iso3];
+  if (!e) return '';
+  const rows = [];
+  for (const k of ['leg', 'pres', 'ref']) {
+    const x = e[k], label = elections.labels[k];
+    if (!x) continue;
+    if (x.last) rows.push([label, k === 'ref' ? `${esc(x.last.name)} <span class="yr">${longDate(x.last.d)}</span>`
+      : longDate(x.last.d) + (x.last.win ? `, won by ${esc(x.last.win)}` : '')]);
+    if (x.next) rows.push([`Next ${label.toLowerCase()}`, roughDate(x.next.d)]);
+  }
+  return rows.length ? `<details class="sect"><summary>Elections</summary>${dl(rows)}</details>` : '';
+}
+
+// Status in words for the Relations tab's treaty rows; the depositary's dates (data/treaties.json).
+const TREATY = { icc: 'Rome Statute (ICC)', paris: 'Paris Agreement', unclos: 'Law of the Sea (UNCLOS)', mines: 'Mine Ban Treaty',
+  cluster: 'Cluster Munitions Convention', att: 'Arms Trade Treaty', genocide: 'Genocide Convention', torture: 'Convention against Torture' };
+const treatyText = t => (t.s === 'party' ? (t.leaving ? `Party; withdrawal takes effect ${longDate(t.leaving)}` : `Party since ${longDate(t.d)}`)
+  : t.s === 'signed' ? `Signed ${longDate(t.d)}, ${t.unsigned ? `then said it will not ratify (${longDate(t.unsigned)})` : 'not ratified'}`
+  : t.s === 'withdrawn' ? `Withdrew ${longDate(t.d)}${t.joined ? ` <span class="yr">party from ${longDate(t.joined)}</span>` : ''}`
+  : 'Not a party');
+
 // The Relations tab: UN votes (when built), the groups the map can show, the ICJ, aid, then every other membership.
 function relationsHTML(d) {
   const iso = d.iso3, out = [];
@@ -2504,11 +2572,13 @@ function relationsHTML(d) {
   const icj = r.law?.icj ? `Accepted <span class="yr">declaration of ${longDate(r.law.icj)}</span>` : d.status === 'un' && !relations.failed ? 'No declaration' : null;
   const facts = [['ICJ compulsory jurisdiction', icj], ['Net aid received', yv(r.oda, v => `${pct(v)} of GNI`)]].filter(x => x[1]);
   if (facts.length) out.push(`<h3>Court and aid</h3>${dl(facts)}`);
+  const tr = treaties?.countries[iso];
+  if (tr) out.push(`<h3>Treaties</h3>${dl(treaties.treaties.map(t => [TREATY[t.id] || t.name, tr[t.id] && treatyText(tr[t.id])]))}`);
   const names = relations.orgNames || {}, coll = new Intl.Collator('en');
   const orgs = (r.orgs || []).map(k => [names[k] || k, k, r.roles?.[k]]).sort((a, b) => coll.compare(a[0], b[0]))
     .map(([nm, k, role]) => `<li>${esc(nm)}${role ? ` (${esc(role)})` : ''}${nm !== k ? ` <span class="yr">${esc(k)}</span>` : ''}</li>`);
   if (orgs.length) out.push(`<h3>${groups.length ? 'Other memberships' : 'Memberships'}</h3>${r.orgsNote ? `<p class="note">${esc(sentence(r.orgsNote))}</p>` : ''}${capped(orgs, 6, 'ul', 'plain lines', 'orgs')}`);
-  const failed = relations.failed ? notLoaded(['memberships, the ICJ and aid figures']) : '';
+  const failed = notLoaded([relations.failed && 'memberships, the ICJ and aid figures', treaties?.failed && 'treaties']);
   return out.length ? out.join('') + failed : failed || `<p class="empty">No relations for ${esc(d.name)} in the sources used here.</p>`;
 }
 function countryHTML(f) {
@@ -2641,7 +2711,7 @@ function countryHTML(f) {
     const nbs = neighbours(f);
     return `${dl(geo)}${atlas?.failed ? notLoaded(['forest cover', 'CO₂ per person']) : ''}<p class="note">Lengths are measured on a 1:50m map and usually come out shorter than official figures.${lengthsNote ? ' ' + esc(lengthsNote) : ''}</p>
       ${nbs.length ? `<h3>Neighbours</h3><div class="chips">${nbs.map(countryButton).join('')}</div>` : ''}
-      ${d.iso3 ? energyHTML(d) + notLoaded([extra?.failed && 'energy and climate figures']) : ''}`;
+      ${d.iso3 ? heritageHTML(d) + energyHTML(d) + notLoaded([heritage?.failed && 'World Heritage sites', extra?.failed && 'energy and climate figures']) : ''}`;
   };
 
   const groups = blocs.blocs.filter(b => b.role.has(d.iso3)).map(b => groupChip(b, d.iso3));
@@ -2681,8 +2751,9 @@ function countryHTML(f) {
       (atlas && !atlas.failed && hasNames ? `<details class="sect"><summary>Names and codes</summary>${dl(codes)}</details>` : '') +
       (d.iso3 ? backgroundHTML(d) : ''),
     people: peoplePanel,
-    economy: economyPanel,
-    institutions: () => prof().institutions + (d.iso3 ? governanceHTML(d) + notLoaded([extra?.failed && 'governance scores']) : ''),
+    economy: () => economyPanel() + (d.iso3 ? tradeHTML(d) + notLoaded([tradeData?.failed && 'trade partners']) : ''),
+    institutions: () => prof().institutions + (d.iso3 ? electionsHTML(d) + governanceHTML(d)
+      + notLoaded([elections?.failed && 'elections', extra?.failed && 'governance scores']) : ''),
     security: () => securityHTML(d, a, ind),
     religion: () => prof().religion,
     divisions: () => prof().divisions,
